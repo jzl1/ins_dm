@@ -286,6 +286,8 @@ static void InsDM_ConCommand()
             "  ins_dm get <key>                       Query a tunable\n"
             "  ins_dm list                            List all tunables\n"
             "  ins_dm status                          Show live match & spawn status\n"
+            "  ins_dm version                         Show plugin version\n"
+            "  ins_dm version_raw                     Show raw plugin version string\n"
             "  ins_dm restart                         Reset scores and restart match\n"
             "  ins_dm loadout <userid> <pri> [sec]    Set player DM loadout\n"
             "  ins_dm addspawn <x> <y> <z> [yaw]      Add custom spawn point\n"
@@ -348,6 +350,14 @@ static void InsDM_ConCommand()
         Msg("[ins_dm] v%s | map=%s | mode=%s | phase=%d | spawns=%d (%s) | TDM=%d:%d\n",
             INSDM_VERSION, s_szCurrentMap, mstr, st.phase, DM_SpawnsCount(), sstr,
             st.teamScore[INS_TEAM_ONE], st.teamScore[INS_TEAM_TWO]);
+    }
+    else if (_stricmp(sub, "version") == 0)
+    {
+        Msg("[ins_dm] version %s\n", INSDM_VERSION);
+    }
+    else if (_stricmp(sub, "version_raw") == 0)
+    {
+        Msg("%s\n", INSDM_VERSION);
     }
     else if (_stricmp(sub, "restart") == 0)
     {

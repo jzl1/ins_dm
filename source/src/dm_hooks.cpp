@@ -225,6 +225,7 @@ void DM_HooksUninstallAll()
 void DM_HooksOnLevelInit()
 {
     s_bBarriersCleared = false;
+    DM_ResetSavedObjectives();
     DM_ClearAllSpawnProtection();
     DM_ClearAllRespawns();
 }
@@ -281,7 +282,10 @@ void DM_KeepRoundAlive()
     // 1. Keep team reinforcement counts topped up so CheckDeathRoundWin never ends the round
     DM_KeepTeamReinforcementsFull();
 
-    // 2. Keep CRunningMode round timer from expiring & resetting the map mid-match
+    // 2. Keep map objectives hidden from client 3D/compass/overview HUD
+    DM_SetObjectivesHidden(true);
+
+    // 3. Keep CRunningMode round timer from expiring & resetting the map mid-match
     void *rmode = DM_GetRunningMode();
     if (rmode && g_pGlobals)
     {

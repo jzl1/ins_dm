@@ -378,6 +378,15 @@ static void AnnounceMatchEnd()
     Msg("%s\n", header);
 }
 
+static void SendShadowedHudBanner(int clientOrZero, float y, int r, int g, int b, const char *msg)
+{
+    if (!msg || !msg[0]) return;
+    // Draw solid black drop-shadow on channel 3 first, then bright foreground on channel 4
+    // (CHudMessage::Paint iterates slots in order with standard alpha blending).
+    DM_SendHudMsg(clientOrZero, 3, -1.0f, y + 0.0028f, 0, 0, 0, 255, 0.0f, 0.0f, 1.6f, msg);
+    DM_SendHudMsg(clientOrZero, 4, -1.0f, y,           r, g, b, 255, 0.0f, 0.0f, 1.6f, msg);
+}
+
 static void RefreshHudScoreboard()
 {
     if (!insdm_hud_scoreboard.GetBool() || !g_pGlobals) return;
@@ -389,19 +398,22 @@ static void RefreshHudScoreboard()
     {
         int rem = (int)(timeLimSec - (now - s_match.matchStartTime));
         if (rem < 0) rem = 0;
-        _snprintf(timeBuf, sizeof(timeBuf), " | %02d:%02d", rem / 60, rem % 60);
+        _snprintf(timeBuf, sizeof(timeBuf), "   %02d:%02d", rem / 60, rem % 60);
     }
 
     int maxCli = g_pGlobals->maxClients;
     if (maxCli > INSDM_MAX_PLAYERS) maxCli = INSDM_MAX_PLAYERS;
 
+    const float kBannerY = 0.045f; // Cleanly below Insurgency's top commander/timer bar
+
     if (s_match.phase == DM_PHASE_WARMUP)
     {
         int rem = (int)(insdm_warmup_time.GetFloat() - (now - s_match.phaseStartTime));
         if (rem < 0) rem = 0;
-        char msg[128];
-        _snprintf(msg, sizeof(msg), "DM WARMUP (%ds) | Type !guns for weapons", rem);
-        DM_SendHudMsg(0, 4, -1.0f, 0.02f, 255, 220, 80, 230, 0.0f, 0.2f, 1.3f, msg);
+        char msg[160];
+        _snprintf(msg, sizeof(msg), "[ DM WARMUP - %ds ]\nType !guns in chat for weapons", rem);
+        msg[sizeof(msg) - 1] = 0;
+        SendShadowedHudBanner(0, kBannerY, 255, 225, 45, msg);
         return;
     }
 
@@ -409,9 +421,10 @@ static void RefreshHudScoreboard()
     {
         int rem = (int)(insdm_intermission_time.GetFloat() - (now - s_match.phaseStartTime));
         if (rem < 0) rem = 0;
-        char msg[128];
-        _snprintf(msg, sizeof(msg), "MATCH COMPLETE | Next map in %ds", rem);
-        DM_SendHudMsg(0, 4, -1.0f, 0.02f, 120, 255, 120, 240, 0.0f, 0.2f, 1.3f, msg);
+        char msg[160];
+        _snprintf(msg, sizeof(msg), "[ MATCH COMPLETE ]\nNext map in %ds", rem);
+        msg[sizeof(msg) - 1] = 0;
+        SendShadowedHudBanner(0, kBannerY, 80, 255, 110, msg);
         return;
     }
 
@@ -420,15 +433,35 @@ static void RefreshHudScoreboard()
         const char *n1 = DM_GetTeamDisplayName(INS_TEAM_ONE);
         const char *n2 = DM_GetTeamDisplayName(INS_TEAM_TWO);
         int lim = insdm_scorelimit_tdm.GetInt();
+        char goalBuf[24] = "";
+        if (lim > 0)
+            _snprintf(goalBuf, sizeof(goalBuf), "  (Goal: %d)", lim);
+
         for (int i = 1; i <= maxCli; i++)
         {
             if (!DM_IsClientInGame(i) || DM_IsClientBot(i)) continue;
-            char msg[160];
-            _snprintf(msg, sizeof(msg), "TDM | %s %d - %d %s (/%d)%s | You: %dK/%dD",
-                      n1, s_match.teamScore[INS_TEAM_ONE],
-                      s_match.teamScore[INS_TEAM_TWO], n2,
-                      lim, timeBuf, s_match.kills[i], s_match.deaths[i]);
-            DM_SendHudMsg(i, 4, -1.0f, 0.02f, 235, 235, 235, 230, 0.0f, 0.2f, 1.3f, msg);
+            char msg[192];
+            if (s_match.streak[i] >= 2)
+            {
+                _snprintf(msg, sizeof(msg),
+                          "[ TDM ]  %s %d  -  %d %s%s%s\nYou: %dK / %dD  |  Streak: %d  |  !guns",
+                          n1, s_match.teamScore[INS_TEAM_ONE],
+                          s_match.teamScore[INS_TEAM_TWO], n2,
+                          goalBuf, timeBuf,
+                          s_match.kills[i], s_match.deaths[i], s_match.streak[i]);
+            }
+            else
+            {
+                _snprintf(msg, sizeof(msg),
+                          "[ TDM ]  %s %d  -  %d %s%s%s\nYou: %dK / %dD   |   !guns",
+                          n1, s_match.teamScore[INS_TEAM_ONE],
+                          s_match.teamScore[INS_TEAM_TWO], n2,
+                          goalBuf, timeBuf,
+                          s_match.kills[i], s_match.deaths[i]);
+            }
+            msg[sizeof(msg) - 1] = 0;
+            // Bright electric cyan pops cleanly over both sunlit sand and dark interiors
+            SendShadowedHudBanner(i, kBannerY, 0, 245, 255, msg);
         }
     }
     else if (s_match.mode == DM_MODE_FFA)
@@ -443,19 +476,33 @@ static void RefreshHudScoreboard()
         for (int i = 1; i <= maxCli; i++)
         {
             if (!DM_IsClientInGame(i) || DM_IsClientBot(i)) continue;
-            char msg[160];
+            char msg[192];
             if (hasLeader > 0)
             {
-                _snprintf(msg, sizeof(msg), "FREE-FOR-ALL | Leader: %s (%d/%d)%s | You: %dK/%dD",
-                          DM_GetPlayerName(leader[0].client), leader[0].kills, lim,
-                          timeBuf, s_match.kills[i], s_match.deaths[i]);
+                if (s_match.streak[i] >= 2)
+                {
+                    _snprintf(msg, sizeof(msg),
+                              "[ FREE-FOR-ALL ]  Leader: %s (%d/%d)%s\nYou: %dK / %dD  |  Streak: %d  |  !guns",
+                              DM_GetPlayerName(leader[0].client), leader[0].kills, lim,
+                              timeBuf, s_match.kills[i], s_match.deaths[i], s_match.streak[i]);
+                }
+                else
+                {
+                    _snprintf(msg, sizeof(msg),
+                              "[ FREE-FOR-ALL ]  Leader: %s (%d/%d)%s\nYou: %dK / %dD   |   !guns",
+                              DM_GetPlayerName(leader[0].client), leader[0].kills, lim,
+                              timeBuf, s_match.kills[i], s_match.deaths[i]);
+                }
             }
             else
             {
-                _snprintf(msg, sizeof(msg), "FREE-FOR-ALL | Shoot EVERYONE (/%d)%s | !guns",
-                          lim, timeBuf);
+                _snprintf(msg, sizeof(msg),
+                          "[ FREE-FOR-ALL ]  Shoot Everyone (Goal: %d)%s\nYou: %dK / %dD   |   !guns",
+                          lim, timeBuf, s_match.kills[i], s_match.deaths[i]);
             }
-            DM_SendHudMsg(i, 4, -1.0f, 0.02f, 255, 195, 90, 235, 0.0f, 0.2f, 1.3f, msg);
+            msg[sizeof(msg) - 1] = 0;
+            // Bright lime-green distinguishes FFA clearly from TDM
+            SendShadowedHudBanner(i, kBannerY, 90, 255, 110, msg);
         }
     }
 }

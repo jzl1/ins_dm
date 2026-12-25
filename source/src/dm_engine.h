@@ -70,6 +70,11 @@ void         DM_SetTeamScore(int teamNum, int score);
 const char  *DM_GetTeamDisplayName(int teamNum);
 void         DM_LoadTeamNamesFromImc(const char *mapName);
 
+// ---- Objective visibility & edict dirty marking ----------------------------
+void DM_MarkEdictChanged(edict_t *ed);
+void DM_ResetSavedObjectives();
+void DM_SetObjectivesHidden(bool hide);
+
 // ---- Player actions (virtual calls) ----------------------------------------
 bool         DM_AcceptInput(CBaseEntity *pEnt, const char *szInput);
 bool         DM_PlayerSpawn(CBaseEntity *pPlayer);

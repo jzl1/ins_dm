@@ -227,6 +227,22 @@ static int s_off_Player_Slot = -1;
 
 static int s_off_Weapon_Clip = -1;
 
+static int s_off_Obj_Hidden = -1;
+static int s_off_Obj_OrdersAllowed = -1;
+static int s_off_Obj_CaptureBlocked = -1;
+
+struct SavedObjectiveState
+{
+    int           entIndex;
+    unsigned char origHidden;
+    unsigned char origOrdersAllowed;
+    unsigned char origCaptureBlocked;
+    bool          valid;
+};
+
+static SavedObjectiveState s_savedObjectives[32];
+static int                 s_savedObjectiveCount = 0;
+
 static char s_szTeamName[4][32] = { "Unassigned", "Team 1", "Team 2", "Spectator" };
 
 // ---- Usermessage IDs -------------------------------------------------------
@@ -341,6 +357,9 @@ void DM_ResetCachedOffsets()
     s_off_Player_Squad = -1;
     s_off_Player_Slot = -1;
     s_off_Weapon_Clip = -1;
+    s_off_Obj_Hidden = -1;
+    s_off_Obj_OrdersAllowed = -1;
+    s_off_Obj_CaptureBlocked = -1;
 }
 
 void DM_RefreshCachedOffsets()
@@ -543,8 +562,9 @@ int DM_GetTeamPlayerCount(int team)
 }
 
 // ---- CPlayTeam helpers -----------------------------------------------------
-CBaseEntity *DM_FindPlayTeamEntity(int teamNum)
+static edict_t *FindPlayTeamEdict(int teamNum, CBaseEntity **outEnt)
 {
+    if (outEnt) *outEnt = NULL;
     if (!g_pEngine || s_off_PlayTeam_TeamNum < 0) return NULL;
     int maxEnts = g_pEngine->GetEntityCount();
     for (int i = 1; i < maxEnts; i++)
@@ -562,19 +582,37 @@ CBaseEntity *DM_FindPlayTeamEntity(int teamNum)
         if (!ent) continue;
         int t = *(int *)((char *)ent + s_off_PlayTeam_TeamNum);
         if (t == teamNum)
-            return ent;
+        {
+            if (outEnt) *outEnt = ent;
+            return ed;
+        }
     }
     return NULL;
+}
+
+CBaseEntity *DM_FindPlayTeamEntity(int teamNum)
+{
+    CBaseEntity *ent = NULL;
+    FindPlayTeamEdict(teamNum, &ent);
+    return ent;
+}
+
+void DM_MarkEdictChanged(edict_t *ed)
+{
+    if (ed && !ed->IsFree())
+        ed->m_fStateFlags |= FL_EDICT_CHANGED | FL_FULL_EDICT_CHANGED;
 }
 
 void DM_ForceTeamReinforcementWave(int teamNum)
 {
     if (!g_pGlobals || s_off_PlayTeam_StartReinforce < 0) return;
-    CBaseEntity *teamEnt = DM_FindPlayTeamEntity(teamNum);
-    if (!teamEnt) return;
+    CBaseEntity *teamEnt = NULL;
+    edict_t *ed = FindPlayTeamEdict(teamNum, &teamEnt);
+    if (!ed || !teamEnt) return;
     *(float *)((char *)teamEnt + s_off_PlayTeam_StartReinforce) = g_pGlobals->curtime - 9999.0f;
     if (s_off_PlayTeam_ReinforcementsLeft >= 0)
         *(int *)((char *)teamEnt + s_off_PlayTeam_ReinforcementsLeft) = 99;
+    DM_MarkEdictChanged(ed);
 }
 
 void DM_KeepTeamReinforcementsFull()
@@ -582,20 +620,115 @@ void DM_KeepTeamReinforcementsFull()
     if (s_off_PlayTeam_ReinforcementsLeft < 0) return;
     for (int t = INS_TEAM_ONE; t <= INS_TEAM_TWO; t++)
     {
-        CBaseEntity *teamEnt = DM_FindPlayTeamEntity(t);
-        if (!teamEnt) continue;
+        CBaseEntity *teamEnt = NULL;
+        edict_t *ed = FindPlayTeamEdict(t, &teamEnt);
+        if (!ed || !teamEnt) continue;
         int *pLeft = (int *)((char *)teamEnt + s_off_PlayTeam_ReinforcementsLeft);
         if (*pLeft < 50)
+        {
             *pLeft = 99;
+            DM_MarkEdictChanged(ed);
+        }
     }
 }
 
 void DM_SetTeamScore(int teamNum, int score)
 {
     if (s_off_PlayTeam_Score < 0) return;
-    CBaseEntity *teamEnt = DM_FindPlayTeamEntity(teamNum);
-    if (!teamEnt) return;
-    *(int *)((char *)teamEnt + s_off_PlayTeam_Score) = score;
+    CBaseEntity *teamEnt = NULL;
+    edict_t *ed = FindPlayTeamEdict(teamNum, &teamEnt);
+    if (!ed || !teamEnt) return;
+    int *pScore = (int *)((char *)teamEnt + s_off_PlayTeam_Score);
+    if (*pScore != score)
+    {
+        *pScore = score;
+        DM_MarkEdictChanged(ed);
+    }
+}
+
+// ---- Objective HUD visibility control --------------------------------------
+void DM_ResetSavedObjectives()
+{
+    memset(s_savedObjectives, 0, sizeof(s_savedObjectives));
+    s_savedObjectiveCount = 0;
+}
+
+static SavedObjectiveState *FindOrSaveObjective(int entIndex, CBaseEntity *ent)
+{
+    for (int i = 0; i < s_savedObjectiveCount; i++)
+    {
+        if (s_savedObjectives[i].valid && s_savedObjectives[i].entIndex == entIndex)
+            return &s_savedObjectives[i];
+    }
+    if (s_savedObjectiveCount >= 32) return NULL;
+    SavedObjectiveState &st = s_savedObjectives[s_savedObjectiveCount++];
+    st.entIndex = entIndex;
+    st.origHidden = (s_off_Obj_Hidden >= 0) ? *(unsigned char *)((char *)ent + s_off_Obj_Hidden) : 0;
+    st.origOrdersAllowed = (s_off_Obj_OrdersAllowed >= 0) ? *(unsigned char *)((char *)ent + s_off_Obj_OrdersAllowed) : 1;
+    st.origCaptureBlocked = (s_off_Obj_CaptureBlocked >= 0) ? *(unsigned char *)((char *)ent + s_off_Obj_CaptureBlocked) : 0;
+    st.valid = true;
+    return &st;
+}
+
+void DM_SetObjectivesHidden(bool hide)
+{
+    if (!g_pEngine) return;
+    int maxEnts = g_pEngine->GetEntityCount();
+    int changedCount = 0;
+
+    for (int i = 1; i < maxEnts; i++)
+    {
+        edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
+        if (!ed || ed->IsFree()) continue;
+        const char *cn = ed->GetClassName();
+        if (!cn || strcmp(cn, "ins_objective") != 0) continue;
+
+        IServerNetworkable *net = ed->GetNetworkable();
+        IServerUnknown *unk = ed->GetUnknown();
+        CBaseEntity *ent = unk ? unk->GetBaseEntity() : NULL;
+        if (!net || !ent) continue;
+
+        if (s_off_Obj_Hidden < 0)
+        {
+            ServerClass *sc = net->GetServerClass();
+            if (sc && sc->m_pTable)
+            {
+                s_off_Obj_Hidden = FindPropInSendTable(sc->m_pTable, "m_bHidden", 0);
+                s_off_Obj_OrdersAllowed = FindPropInSendTable(sc->m_pTable, "m_bOrdersAllowed", 0);
+                s_off_Obj_CaptureBlocked = FindPropInSendTable(sc->m_pTable, "m_bCaptureBlocked", 0);
+            }
+        }
+        if (s_off_Obj_Hidden < 0) continue;
+
+        SavedObjectiveState *saved = FindOrSaveObjective(i, ent);
+        unsigned char wantHidden = hide ? 1 : (saved ? saved->origHidden : 0);
+        unsigned char wantOrders = hide ? 0 : (saved ? saved->origOrdersAllowed : 1);
+        unsigned char wantBlocked = hide ? 1 : (saved ? saved->origCaptureBlocked : 0);
+
+        bool dirty = false;
+        unsigned char *pHidden = (unsigned char *)((char *)ent + s_off_Obj_Hidden);
+        if (*pHidden != wantHidden) { *pHidden = wantHidden; dirty = true; }
+
+        if (s_off_Obj_OrdersAllowed >= 0)
+        {
+            unsigned char *pOrders = (unsigned char *)((char *)ent + s_off_Obj_OrdersAllowed);
+            if (*pOrders != wantOrders) { *pOrders = wantOrders; dirty = true; }
+        }
+        if (s_off_Obj_CaptureBlocked >= 0)
+        {
+            unsigned char *pBlocked = (unsigned char *)((char *)ent + s_off_Obj_CaptureBlocked);
+            if (*pBlocked != wantBlocked) { *pBlocked = wantBlocked; dirty = true; }
+        }
+
+        if (dirty)
+        {
+            DM_MarkEdictChanged(ed);
+            changedCount++;
+        }
+    }
+
+    if (changedCount > 0)
+        Msg("[ins_dm] %s %d map objectives on HUD\n", hide ? "Hid" : "Restored", changedCount);
 }
 
 const char *DM_GetTeamDisplayName(int teamNum)
@@ -965,7 +1098,22 @@ static void SendTextMsgDest(int clientOrZeroForAll, int dest, const char *msg)
 
 void DM_SendChat(int clientOrZeroForAll, const char *msg)
 {
-    SendTextMsgDest(clientOrZeroForAll, 3, msg); // HUD_PRINTTALK
+    if (!g_pEngine || !msg || !msg[0]) return;
+    if (s_umSayText >= 0)
+    {
+        CDMRecipientFilter filter;
+        if (clientOrZeroForAll > 0) filter.AddClient(clientOrZeroForAll);
+        else filter.AddAllHumans();
+        if (filter.GetRecipientCount() <= 0) return;
+
+        bf_write *bf = g_pEngine->UserMessageBegin(&filter, s_umSayText);
+        if (!bf) return;
+        bf->WriteByte(0); // SAYTYPE_SERVER (verified in UTIL_SayText)
+        bf->WriteString(msg);
+        g_pEngine->MessageEnd();
+        return;
+    }
+    SendTextMsgDest(clientOrZeroForAll, 3, msg); // fallback HUD_PRINTTALK
 }
 
 void DM_SendCenterText(int clientOrZeroForAll, const char *msg)

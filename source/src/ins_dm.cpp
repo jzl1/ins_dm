@@ -65,6 +65,7 @@ CfgVar insdm_debug("debug", "0", "Verbose debug logging to server console (1=on,
 
 static char s_szCurrentMap[64] = {0};
 static int  s_nAppliedMode = -1;
+static bool s_bLevelActive = false;
 static bool s_bSpawnLoadPending = false;
 static float s_flLevelStartTime = 0.0f;
 
@@ -166,8 +167,13 @@ static void SyncModeTransition(bool announce)
     {
         DM_HooksInstallIfReady();
         DM_DisableMapBarriers();
+        DM_SetObjectivesHidden(true);
         if (DM_SpawnsCount() == 0 && s_szCurrentMap[0])
             DM_SpawnsLoadForMap(s_szCurrentMap);
+    }
+    else
+    {
+        DM_SetObjectivesHidden(false);
     }
 
     Msg("[ins_dm] Mode switched to %s (%d)\n",
@@ -295,6 +301,223 @@ static ConCommand s_cmdInsDM("ins_dm", InsDM_ConCommand,
                              "Insurgency Deathmatch (TDM & FFA) control command",
                              FCVAR_PLUGIN);
 
+// ---- Chat ConCommand hooks (`say2`, `say`, `say_team`) ---------------------
+// In Source 2006 / Insurgency MIC, in-game chat invokes `say2 <type> <radio> <msg>`
+// (or `say <msg>`), which are registered as FCVAR_GAMEDLL ConCommands. The engine
+// dispatches those directly via ConCommand::Dispatch() without invoking
+// IServerPluginCallbacks::ClientCommand(), so we wrap their m_fnCommandCallback
+// pointers while tracking the active speaker via SetCommandClient().
+static int s_nCommandClientIndex = -1;
+
+struct HookedChatCmd
+{
+    const char        *name;
+    ConCommandBase    *cmd;
+    FnCommandCallback  origCb;
+    FnCommandCallback  hookCb;
+    bool               isSay2;
+};
+
+static int s_nConCmdCbOffset = -1;
+
+static int FindConCommandCallbackOffset()
+{
+    void *target = (void *)&InsDM_ConCommand;
+    const unsigned char *base = (const unsigned char *)&s_cmdInsDM;
+    for (int off = (int)sizeof(ConCommandBase);
+         off <= (int)sizeof(ConCommand) - (int)sizeof(void *);
+         off += (int)sizeof(void *))
+    {
+        if (*(void *const *)(base + off) == target)
+            return off;
+    }
+    return -1;
+}
+
+static bool TryHandleChatCommand(int client, bool isSay2)
+{
+    if (!g_pEngine || insdm_mode.GetInt() == DM_MODE_OFF)
+        return false;
+    if (client < 1 || client > INSDM_MAX_PLAYERS)
+        return false;
+    if (!DM_IsClientInGame(client) || DM_IsClientBot(client))
+        return false;
+
+    int argc = g_pEngine->Cmd_Argc();
+    int msgArgIdx = isSay2 ? 3 : 1;
+    if (argc <= msgArgIdx)
+        return false;
+
+    const char *raw = g_pEngine->Cmd_Argv(msgArgIdx);
+    if (!raw) return false;
+    while (*raw == ' ' || *raw == '\t' || *raw == '"') raw++;
+    if (!*raw) return false;
+
+    // Extract first whitespace-delimited token and optional second token
+    char tok1[32] = {0};
+    char tok2[32] = {0};
+    int len1 = 0;
+    const char *p = raw;
+    while (*p && *p != ' ' && *p != '\t' && *p != '"' && *p != '\r' && *p != '\n' && len1 < 31)
+        tok1[len1++] = *p++;
+    tok1[len1] = 0;
+
+    while (*p == ' ' || *p == '\t' || *p == '"') p++;
+    if (*p)
+    {
+        int len2 = 0;
+        while (*p && *p != ' ' && *p != '\t' && *p != '"' && *p != '\r' && *p != '\n' && len2 < 31)
+            tok2[len2++] = *p++;
+        tok2[len2] = 0;
+    }
+    else if (argc > msgArgIdx + 1)
+    {
+        const char *next = g_pEngine->Cmd_Argv(msgArgIdx + 1);
+        if (next)
+        {
+            while (*next == ' ' || *next == '\t' || *next == '"') next++;
+            int len2 = 0;
+            while (*next && *next != ' ' && *next != '\t' && *next != '"' && *next != '\r' && *next != '\n' && len2 < 31)
+                tok2[len2++] = *next++;
+            tok2[len2] = 0;
+        }
+    }
+
+    if (_stricmp(tok1, "!guns") == 0 || _stricmp(tok1, "/guns") == 0 ||
+        _stricmp(tok1, "!gun") == 0  || _stricmp(tok1, "/gun") == 0  ||
+        _stricmp(tok1, "!weapons") == 0 || _stricmp(tok1, "/weapons") == 0 ||
+        _stricmp(tok1, "!loadout") == 0 || _stricmp(tok1, "/loadout") == 0 ||
+        _stricmp(tok1, "guns") == 0)
+    {
+        if (tok2[0])
+        {
+            const DMWeaponDef *wpn = DM_FindWeaponByName(tok2);
+            if (wpn && (wpn->slot == DMWPN_PRIMARY || wpn->slot == DMWPN_SECONDARY))
+            {
+                char err[128] = {0};
+                int uid = DM_GetPlayerUserId(client);
+                bool ok = (wpn->slot == DMWPN_PRIMARY)
+                    ? DM_LoadoutSetByCommand(uid, wpn->shortName, "-", err, sizeof(err))
+                    : DM_LoadoutSetByCommand(uid, "-", wpn->shortName, err, sizeof(err));
+                char reply[160];
+                if (ok)
+                    _snprintf(reply, sizeof(reply), "[DM] Selected %s.", wpn->displayName);
+                else
+                    _snprintf(reply, sizeof(reply), "[DM] %s", err[0] ? err : "Could not select weapon.");
+                reply[sizeof(reply) - 1] = 0;
+                DM_SendChat(client, reply);
+                return true;
+            }
+        }
+        DM_LoadoutOpenMenu(client);
+        return true;
+    }
+
+    if (_stricmp(tok1, "!score") == 0 || _stricmp(tok1, "/score") == 0 ||
+        _stricmp(tok1, "!dm") == 0    || _stricmp(tok1, "/dm") == 0)
+    {
+        DM_MatchPrintScoreToClient(client);
+        return true;
+    }
+
+    return false;
+}
+
+static void Hook_Say2Callback();
+static void Hook_SayCallback();
+static void Hook_SayTeamCallback();
+
+static HookedChatCmd s_chatHooks[3] = {
+    { "say2",     NULL, NULL, Hook_Say2Callback,    true  },
+    { "say",      NULL, NULL, Hook_SayCallback,     false },
+    { "say_team", NULL, NULL, Hook_SayTeamCallback, false }
+};
+
+static void DispatchHookedChat(int idx)
+{
+    int client = s_nCommandClientIndex + 1;
+    if (TryHandleChatCommand(client, s_chatHooks[idx].isSay2))
+        return;
+    if (s_chatHooks[idx].origCb)
+        s_chatHooks[idx].origCb();
+}
+
+static void Hook_Say2Callback()    { DispatchHookedChat(0); }
+static void Hook_SayCallback()     { DispatchHookedChat(1); }
+static void Hook_SayTeamCallback() { DispatchHookedChat(2); }
+
+static void InstallChatCommandHooks()
+{
+    if (!g_pCVar) return;
+    if (s_nConCmdCbOffset < 0)
+        s_nConCmdCbOffset = FindConCommandCallbackOffset();
+    if (s_nConCmdCbOffset < 0)
+    {
+        Msg("[ins_dm] WARNING: could not resolve ConCommand callback offset; chat hooks skipped\n");
+        return;
+    }
+
+    int newlyHooked = 0;
+    for (ConCommandBase *cur = g_pCVar->GetCommands(); cur; cur = const_cast<ConCommandBase *>(cur->GetNext()))
+    {
+        if (!cur->IsCommand()) continue;
+        // Only hook game-DLL-owned commands (never another plugin's dynamically freed ConCommands)
+        if (!cur->IsBitSet(FCVAR_GAMEDLL)) continue;
+        const char *nm = cur->GetName();
+        if (!nm) continue;
+
+        for (int i = 0; i < 3; i++)
+        {
+            if (s_chatHooks[i].cmd != NULL) continue;
+            if (_stricmp(nm, s_chatHooks[i].name) != 0) continue;
+
+            FnCommandCallback *pSlot = (FnCommandCallback *)((char *)cur + s_nConCmdCbOffset);
+            if (*pSlot && *pSlot != s_chatHooks[i].hookCb)
+            {
+                s_chatHooks[i].cmd = cur;
+                s_chatHooks[i].origCb = *pSlot;
+                *pSlot = s_chatHooks[i].hookCb;
+                newlyHooked++;
+            }
+        }
+    }
+
+    if (newlyHooked > 0)
+        Msg("[ins_dm] Hooked %d chat ConCommands (say2=%d say=%d say_team=%d, cbOff=%d)\n",
+            newlyHooked,
+            s_chatHooks[0].cmd != NULL,
+            s_chatHooks[1].cmd != NULL,
+            s_chatHooks[2].cmd != NULL,
+            s_nConCmdCbOffset);
+}
+
+static void UninstallChatCommandHooks()
+{
+    if (!g_pCVar || s_nConCmdCbOffset < 0) return;
+
+    // Walk the live ConCommand list first so we never dereference an already-unloaded command
+    for (ConCommandBase *cur = g_pCVar->GetCommands(); cur; cur = const_cast<ConCommandBase *>(cur->GetNext()))
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            if (s_chatHooks[i].cmd == cur && s_chatHooks[i].origCb)
+            {
+                FnCommandCallback *pSlot = (FnCommandCallback *)((char *)cur + s_nConCmdCbOffset);
+                if (*pSlot == s_chatHooks[i].hookCb)
+                    *pSlot = s_chatHooks[i].origCb;
+                s_chatHooks[i].cmd = NULL;
+                s_chatHooks[i].origCb = NULL;
+            }
+        }
+    }
+
+    for (int i = 0; i < 3; i++)
+    {
+        s_chatHooks[i].cmd = NULL;
+        s_chatHooks[i].origCb = NULL;
+    }
+}
+
 // ---- Plugin class ----------------------------------------------------------
 class CInsDMPlugin : public IServerPluginCallbacks, public IGameEventListener2
 {
@@ -324,6 +547,8 @@ public:
         if (g_pCVar)
             g_pCVar->RegisterConCommandBase(&s_cmdInsDM);
 
+        InstallChatCommandHooks();
+
         srand((unsigned int)time(NULL));
         DM_ResolveUserMessages();
         DM_RefreshCachedOffsets();
@@ -345,6 +570,9 @@ public:
         if (g_pGameEventManager)
             g_pGameEventManager->RemoveListener(this);
 
+        if (s_bLevelActive)
+            DM_SetObjectivesHidden(false);
+        UninstallChatCommandHooks();
         DM_HooksUninstallAll();
         DM_SpawnsReset();
         DM_LoadoutResetAll();
@@ -393,6 +621,8 @@ public:
         (void)pEdictList; (void)edictCount; (void)clientMax;
         DM_RefreshCachedOffsets();
         DM_HooksInstallIfReady();
+        InstallChatCommandHooks();
+        s_bLevelActive = true;
         if (insdm_mode.GetInt() != DM_MODE_OFF)
         {
             SyncModeTransition(false);
@@ -400,6 +630,7 @@ public:
                 DM_SpawnsLoadForMap(s_szCurrentMap);
             s_bSpawnLoadPending = false;
             DM_DisableMapBarriers();
+            DM_SetObjectivesHidden(true);
         }
     }
 
@@ -456,6 +687,7 @@ public:
 
     virtual void LevelShutdown(void)
     {
+        s_bLevelActive = false;
         memset(s_bPendingSpawnSetup, 0, sizeof(s_bPendingSpawnSetup));
         DM_ClearAllSpawnProtection();
         DM_ClearAllRespawns();
@@ -496,7 +728,7 @@ public:
     {
         (void)pEntity; (void)playername;
     }
-    virtual void SetCommandClient(int index) { (void)index; }
+    virtual void SetCommandClient(int index) { s_nCommandClientIndex = index; }
     virtual void ClientSettingsChanged(edict_t *pEdict) { (void)pEdict; }
     virtual PLUGIN_RESULT ClientConnect(bool *bAllowConnect, edict_t *pEntity,
                                         const char *pszName, const char *pszAddress,
@@ -535,23 +767,16 @@ public:
             return PLUGIN_STOP;
         }
 
-        // Chat commands (`say` / `say_team`)
-        if (_stricmp(cmd, "say") == 0 || _stricmp(cmd, "say_team") == 0)
+        // Chat commands fallback (`say2` / `say` / `say_team`)
+        if (_stricmp(cmd, "say2") == 0)
         {
-            const char *arg = (g_pEngine->Cmd_Argc() >= 2) ? g_pEngine->Cmd_Argv(1) : "";
-            while (*arg == ' ' || *arg == '\t' || *arg == '"') arg++;
-            if (_strnicmp(arg, "!guns", 5) == 0 || _strnicmp(arg, "/guns", 5) == 0 ||
-                _stricmp(arg, "guns") == 0)
-            {
-                DM_LoadoutOpenMenu(client);
+            if (TryHandleChatCommand(client, true))
                 return PLUGIN_STOP;
-            }
-            if (_strnicmp(arg, "!score", 6) == 0 || _strnicmp(arg, "/score", 6) == 0 ||
-                _strnicmp(arg, "!dm", 3) == 0)
-            {
-                DM_MatchPrintScoreToClient(client);
+        }
+        else if (_stricmp(cmd, "say") == 0 || _stricmp(cmd, "say_team") == 0)
+        {
+            if (TryHandleChatCommand(client, false))
                 return PLUGIN_STOP;
-            }
         }
 
         return PLUGIN_CONTINUE;

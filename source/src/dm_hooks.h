@@ -17,6 +17,7 @@ void DM_HooksOnLevelInit();
 void DM_ApplyModeConVars(int mode);
 void DM_DisableMapBarriers();
 void DM_KeepRoundAlive();
+void DM_SetFFMsgSuppressed(bool suppress);
 
 // Spawn protection
 void DM_GrantSpawnProtection(int client, float durationSec);

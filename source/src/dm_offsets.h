@@ -68,6 +68,16 @@
   #define INSDM_WIN_PLAYER_WEAPON_SUBOBJ_OFFSET    2644
 #endif
 
+// ---- CINSPlayer member field offsets ---------------------------------------
+// Verified in server_i486.i64 (CanSendFFMessage @ 0x6bebde / ExtendFFMessage @ 0x6bec00)
+// and server.i64 (CanSendFFMessage @ 0x1010c6e0 / OnTakeDamage_Alive @ 0x10113200):
+//   float m_flNextFFMessage: CanSendFFMessage returns (curtime >= m_flNextFFMessage)
+#ifdef _LINUX
+  #define INSDM_PLAYER_NEXT_FF_MSG_OFFSET          0x10E8
+#else
+  #define INSDM_PLAYER_NEXT_FF_MSG_OFFSET          0x10D4
+#endif
+
 // ---- CWeaponBallisticBase / CBaseCombatWeapon vtable slots -----------------
 #ifdef _LINUX
   #define INSDM_VT_WEAPON_GET_WEAPON_ID            180

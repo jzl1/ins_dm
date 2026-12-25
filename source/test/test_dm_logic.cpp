@@ -102,6 +102,32 @@ static void TestWeaponCatalog()
     int nWithExp = DM_CollectAllowedWeapons(DMWPN_PRIMARY, true, listWithExp, 32);
     CHECK(nNoExp == 14, "14 non-explosive primaries");
     CHECK(nWithExp == 16, "16 primaries when explosives enabled (m16m203 + rpg7)");
+
+    // Weighted bot loadout picker: verify explosives excluded when disabled,
+    // rifles dominate distribution, and snipers/shotguns/LMGs still appear.
+    int rifleCount = 0, heavyOrSpecCount = 0, expCount = 0;
+    for (unsigned int r = 0; r < 1000; r++)
+    {
+        const DMWeaponDef *w = DM_PickWeightedWeapon(DMWPN_PRIMARY, false, r * 37u + 11u);
+        CHECK(w != NULL && !w->isExplosive, "weighted pick never returns explosive when disabled");
+        if (w)
+        {
+            if (w->id == 4 || w->id == 5 || w->id == 2 || w->id == 14 || w->id == 24
+                || w->id == 18 || w->id == 8 || w->id == 19)
+                rifleCount++;
+            else
+                heavyOrSpecCount++;
+        }
+        const DMWeaponDef *wExp = DM_PickWeightedWeapon(DMWPN_PRIMARY, true, r * 29u + 3u);
+        if (wExp && wExp->isExplosive)
+            expCount++;
+    }
+    CHECK(rifleCount > heavyOrSpecCount * 2, "weighted distribution favors rifles/carbines over specialists");
+    CHECK(heavyOrSpecCount > 100, "specialists (LMGs/snipers/shotguns) still appear regularly");
+    CHECK(expCount > 0, "explosive primaries appear when allowExplosives=true");
+
+    const DMWeaponDef *sec = DM_PickWeightedWeapon(DMWPN_SECONDARY, false, 42u);
+    CHECK(sec && sec->slot == DMWPN_SECONDARY, "weighted secondary pick returns valid pistol");
 }
 
 static void TestTDMAndFFAMatchLogic()

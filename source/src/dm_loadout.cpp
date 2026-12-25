@@ -23,37 +23,39 @@ extern CfgVar insdm_refill_on_kill;
 extern CfgVar insdm_auto_slot;
 extern CfgVar insdm_auto_slot_delay;
 extern CfgVar insdm_instant_weapon_swap;
+extern CfgVar insdm_bot_random_loadout;
 extern CfgVar insdm_debug;
 #endif
 
 // ---- Verified Insurgency MIC weapon catalog (from GetWeaponID() in IDA) ----
 static const DMWeaponDef s_weaponCatalog[] = {
-    // Primaries (non-explosive)
-    {  4, "m4",      "M4A1",           DMWPN_PRIMARY,   30, 5, false },
-    {  5, "m4med",   "M4A1 Aimpoint",  DMWPN_PRIMARY,   30, 5, false },
-    {  2, "m16a4",   "M16A4",          DMWPN_PRIMARY,   30, 5, false },
-    { 14, "ak47",    "AK-47",          DMWPN_PRIMARY,   30, 5, false },
-    { 24, "aks74u",  "AKS-74U",        DMWPN_PRIMARY,   30, 5, false },
-    { 18, "fnfal",   "FN FAL",         DMWPN_PRIMARY,   20, 5, false },
-    {  8, "m14",     "M14 EBR",        DMWPN_PRIMARY,   20, 5, false },
-    { 19, "sks",     "SKS",            DMWPN_PRIMARY,   10, 9, false },
-    { 22, "svd",     "SVD Dragunov",   DMWPN_PRIMARY,   10, 5, false },
-    { 21, "l42a1",   "L42A1 Sniper",   DMWPN_PRIMARY,   10, 5, false },
-    {  9, "m249",    "M249 SAW",       DMWPN_PRIMARY,  200, 3, false },
-    { 15, "rpk",     "RPK",            DMWPN_PRIMARY,   75, 3, false },
-    { 10, "m1014",   "M1014 Shotgun",  DMWPN_PRIMARY,    7, 5, false },
-    { 20, "toz",     "TOZ-194",        DMWPN_PRIMARY,    6, 5, false },
+    // Primaries (non-explosive) — weighted heavily toward rifles/carbines,
+    // with smaller shares for LMGs, DMRs/snipers, and shotguns.
+    {  4, "m4",      "M4A1",           DMWPN_PRIMARY,   30, 5, false, 14 },
+    {  5, "m4med",   "M4A1 Aimpoint",  DMWPN_PRIMARY,   30, 5, false, 12 },
+    {  2, "m16a4",   "M16A4",          DMWPN_PRIMARY,   30, 5, false, 12 },
+    { 14, "ak47",    "AK-47",          DMWPN_PRIMARY,   30, 5, false, 14 },
+    { 24, "aks74u",  "AKS-74U",        DMWPN_PRIMARY,   30, 5, false, 12 },
+    { 18, "fnfal",   "FN FAL",         DMWPN_PRIMARY,   20, 5, false,  8 },
+    {  8, "m14",     "M14 EBR",        DMWPN_PRIMARY,   20, 5, false,  7 },
+    { 19, "sks",     "SKS",            DMWPN_PRIMARY,   10, 9, false,  6 },
+    { 22, "svd",     "SVD Dragunov",   DMWPN_PRIMARY,   10, 5, false,  4 },
+    { 21, "l42a1",   "L42A1 Sniper",   DMWPN_PRIMARY,   10, 5, false,  4 },
+    {  9, "m249",    "M249 SAW",       DMWPN_PRIMARY,  200, 3, false,  5 },
+    { 15, "rpk",     "RPK",            DMWPN_PRIMARY,   75, 3, false,  5 },
+    { 10, "m1014",   "M1014 Shotgun",  DMWPN_PRIMARY,    7, 5, false,  4 },
+    { 20, "toz",     "TOZ-194",        DMWPN_PRIMARY,    6, 5, false,  4 },
     // Primaries (explosive — gated by insdm_allow_explosives)
-    {  3, "m16m203", "M16A4 M203",     DMWPN_PRIMARY,   30, 5, true  },
-    { 16, "rpg7",    "RPG-7",          DMWPN_PRIMARY,    1, 2, true  },
+    {  3, "m16m203", "M16A4 M203",     DMWPN_PRIMARY,   30, 5, true,   4 },
+    { 16, "rpg7",    "RPG-7",          DMWPN_PRIMARY,    1, 2, true,   2 },
     // Sidearms
-    {  6, "m9",      "M9 Beretta",     DMWPN_SECONDARY, 15, 3, false },
-    {  7, "1911",    "M1911 .45",      DMWPN_SECONDARY,  7, 3, false },
-    { 17, "makarov", "Makarov",        DMWPN_SECONDARY, 10, 3, false },
+    {  6, "m9",      "M9 Beretta",     DMWPN_SECONDARY, 15, 3, false, 10 },
+    {  7, "1911",    "M1911 .45",      DMWPN_SECONDARY,  7, 3, false,  8 },
+    { 17, "makarov", "Makarov",        DMWPN_SECONDARY, 10, 3, false, 10 },
     // Grenades (optional when allow_explosives=1)
-    {  0, "m67",     "M67 Frag",       DMWPN_GRENADE,    1, 1, true  },
-    { 13, "rgd5",    "RGD-5 Frag",     DMWPN_GRENADE,    1, 1, true  },
-    {  1, "m18",     "M18 Smoke",      DMWPN_GRENADE,    1, 1, false },
+    {  0, "m67",     "M67 Frag",       DMWPN_GRENADE,    1, 1, true,   1 },
+    { 13, "rgd5",    "RGD-5 Frag",     DMWPN_GRENADE,    1, 1, true,   1 },
+    {  1, "m18",     "M18 Smoke",      DMWPN_GRENADE,    1, 1, false,  1 },
 };
 
 static const int s_weaponCatalogCount = (int)(sizeof(s_weaponCatalog) / sizeof(s_weaponCatalog[0]));
@@ -123,6 +125,35 @@ int DM_CollectAllowedWeapons(int slot, bool allowExplosives,
     return n;
 }
 
+const DMWeaponDef *DM_PickWeightedWeapon(int slot, bool allowExplosives,
+                                         unsigned int randVal)
+{
+    const DMWeaponDef *list[32];
+    int n = DM_CollectAllowedWeapons(slot, allowExplosives, list, 32);
+    if (n <= 0) return NULL;
+
+    unsigned int totalWeight = 0;
+    for (int i = 0; i < n; i++)
+    {
+        int w = list[i]->botWeight;
+        if (w < 1) w = 1;
+        totalWeight += (unsigned int)w;
+    }
+    if (totalWeight == 0) return list[0];
+
+    unsigned int target = randVal % totalWeight;
+    unsigned int accum = 0;
+    for (int i = 0; i < n; i++)
+    {
+        int w = list[i]->botWeight;
+        if (w < 1) w = 1;
+        accum += (unsigned int)w;
+        if (target < accum)
+            return list[i];
+    }
+    return list[n - 1];
+}
+
 // ============================================================================
 // Engine-integrated loadout state, native ShowMenu, auto-slot, kill refill
 // ============================================================================
@@ -175,6 +206,7 @@ void DM_LoadoutOnClientConnect(int client)
 {
     if (client < 1 || client > INSDM_MAX_PLAYERS) return;
     s_loadouts[client].initialized = false;
+    s_loadouts[client].manualOverride = false;
     s_menuState[client] = DMMENU_NONE;
     s_menuPage[client] = 0;
     s_clientJoinTime[client] = g_pGlobals ? g_pGlobals->curtime : 0.0f;
@@ -186,11 +218,22 @@ void DM_LoadoutOnClientDisconnect(int client)
 {
     if (client < 1 || client > INSDM_MAX_PLAYERS) return;
     s_loadouts[client].initialized = false;
+    s_loadouts[client].manualOverride = false;
     s_menuState[client] = DMMENU_NONE;
     s_menuPage[client] = 0;
     s_clientJoinTime[client] = 0.0f;
     s_nextAutoSlotTry[client] = 0.0f;
     s_autoSlotStep[client] = 0;
+}
+
+static void RollBotWeightedLoadout(int client)
+{
+    bool allowExp = insdm_allow_explosives.GetBool();
+    const DMWeaponDef *pri = DM_PickWeightedWeapon(DMWPN_PRIMARY, allowExp, (unsigned int)rand());
+    const DMWeaponDef *sec = DM_PickWeightedWeapon(DMWPN_SECONDARY, allowExp, (unsigned int)rand());
+    s_loadouts[client].primaryId = pri ? pri->id : 4;
+    s_loadouts[client].secondaryId = sec ? sec->id : 6;
+    s_loadouts[client].initialized = true;
 }
 
 void DM_LoadoutApplyToPlayer(int client)
@@ -200,6 +243,13 @@ void DM_LoadoutApplyToPlayer(int client)
 
     CBaseEntity *pPlayer = DM_GetBaseEntity(client);
     if (!pPlayer) return;
+
+    if (DM_IsClientBot(client) && !s_loadouts[client].manualOverride)
+    {
+        int botMode = insdm_bot_random_loadout.GetInt();
+        if (botMode == 1 || (botMode == 2 && !s_loadouts[client].initialized))
+            RollBotWeightedLoadout(client);
+    }
 
     EnsureDefaultLoadout(client);
     const DMWeaponDef *pri = DM_FindWeaponById(s_loadouts[client].primaryId);
@@ -493,6 +543,7 @@ bool DM_LoadoutSetByCommand(int userid, const char *primaryName, const char *sec
     }
 
     s_loadouts[client].initialized = true;
+    s_loadouts[client].manualOverride = true;
     if (DM_IsPlayerAlive(client) && (insdm_instant_weapon_swap.GetBool() || DM_IsSpawnProtected(client)))
         DM_LoadoutApplyToPlayer(client);
 

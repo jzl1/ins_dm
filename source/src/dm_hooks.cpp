@@ -45,6 +45,27 @@ static PlayerRelationshipFn   s_OrigPlayerRelationship = NULL;
 static ObjCaptureAllowedFn    s_OrigObjCaptureAllowed = NULL;
 static NoteWeaponFiredFn      s_OrigNoteWeaponFired = NULL;
 
+static inline void SetPlayerNextFFMsg(CBaseEntity *pPlayer, float nextTime)
+{
+    if (!pPlayer) return;
+    *(float *)((char *)pPlayer + INSDM_PLAYER_NEXT_FF_MSG_OFFSET) = nextTime;
+}
+
+void DM_SetFFMsgSuppressed(bool suppress)
+{
+    if (!g_pGlobals || !g_pEngine) return;
+    int maxCli = g_pGlobals->maxClients;
+    if (maxCli > INSDM_MAX_PLAYERS) maxCli = INSDM_MAX_PLAYERS;
+    float target = suppress ? (g_pGlobals->curtime + 60.0f) : 0.0f;
+    for (int i = 1; i <= maxCli; i++)
+    {
+        if (!DM_IsClientInGame(i)) continue;
+        CBaseEntity *pPlayer = DM_GetBaseEntity(i);
+        if (pPlayer)
+            SetPlayerNextFFMsg(pPlayer, target);
+    }
+}
+
 // ---- Hook implementations --------------------------------------------------
 #ifdef _LINUX
 static bool Hook_FPlayerCanTakeDamage(void *pThis, void *pPlayer, void *pAttacker)
@@ -63,7 +84,20 @@ static bool __fastcall Hook_FPlayerCanTakeDamage(void *pThis, void *edx, void *p
             return false;
 
         if (mode == DM_MODE_FFA)
+        {
+            // Keep attacker's m_flNextFFMessage in the future right before
+            // CINSPlayer::OnTakeDamage_Alive checks CanSendFFMessage(), suppressing
+            // both the "X Attacked a Teammate" (FFMsg) broadcast and friendly-hit hint.
+            if (pAttacker && g_pGlobals)
+            {
+                int atkIdx = DM_EntIndexOfBaseEntity((CBaseEntity *)pAttacker);
+                int maxCli = g_pGlobals->maxClients;
+                if (maxCli > INSDM_MAX_PLAYERS) maxCli = INSDM_MAX_PLAYERS;
+                if (atkIdx >= 1 && atkIdx <= maxCli)
+                    SetPlayerNextFFMsg((CBaseEntity *)pAttacker, g_pGlobals->curtime + 60.0f);
+            }
             return true;
+        }
     }
     return s_OrigCanTakeDamage ? s_OrigCanTakeDamage(pThis, pPlayer, pAttacker) : true;
 }
@@ -235,6 +269,7 @@ void DM_ApplyModeConVars(int mode)
 {
     if (mode == DM_MODE_OFF)
     {
+        DM_SetFFMsgSuppressed(false);
         DM_RestoreAllSavedConVars();
         return;
     }
@@ -246,6 +281,7 @@ void DM_ApplyModeConVars(int mode)
     DM_SetSavedConVarInt("mp_tkpunish", 0);
     DM_SetSavedConVarInt("ins_spawnprotection", 0);
     DM_SetSavedConVarInt("mp_friendlyfire", (mode == DM_MODE_FFA) ? 1 : 0);
+    DM_SetFFMsgSuppressed(mode == DM_MODE_FFA);
 }
 
 void DM_DisableMapBarriers()
@@ -293,6 +329,11 @@ void DM_KeepRoundAlive()
         *(int *)((char *)rmode + INSDM_RMODE_TIMER_TYPE_OFFSET) = 0;
         *(float *)((char *)rmode + INSDM_RMODE_ROUND_START_OFFSET) = g_pGlobals->curtime;
     }
+
+    // 4. In FFA, keep per-player FFMsg cooldown pushed ahead so OnTakeDamage_Alive
+    //    never emits "X Attacked a Teammate" or the friendly-hit hint.
+    if (insdm_mode.GetInt() == DM_MODE_FFA)
+        DM_SetFFMsgSuppressed(true);
 }
 
 // ---- Spawn protection ------------------------------------------------------

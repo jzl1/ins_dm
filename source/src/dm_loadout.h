@@ -21,6 +21,7 @@ struct DMWeaponDef
     int         clipSize;
     int         spareClips;
     bool        isExplosive;
+    int         botWeight;   // relative weight for DM bot random loadouts
 };
 
 struct DMPlayerLoadout
@@ -28,6 +29,7 @@ struct DMPlayerLoadout
     int  primaryId;
     int  secondaryId;
     bool initialized;
+    bool manualOverride;     // true if set explicitly via !guns or `ins_dm loadout`
 };
 
 enum DMMenuState
@@ -45,6 +47,8 @@ const DMWeaponDef *DM_FindWeaponByName(const char *name);
 int                DM_GetWeaponClipSize(int weaponId);
 int                DM_CollectAllowedWeapons(int slot, bool allowExplosives,
                                             const DMWeaponDef **outList, int maxOut);
+const DMWeaponDef *DM_PickWeightedWeapon(int slot, bool allowExplosives,
+                                         unsigned int randVal);
 
 #ifndef TESTING_NATIVE
 void DM_LoadoutResetAll();

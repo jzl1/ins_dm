@@ -30,6 +30,7 @@
 #include "dm_spawns.h"
 #include "dm_loadout.h"
 #include "dm_match.h"
+#include "ins_dm_api.h"
 
 // ---- Engine interfaces -----------------------------------------------------
 IVEngineServer       *g_pEngine = NULL;
@@ -57,6 +58,7 @@ CfgVar insdm_refill_on_kill("refill_on_kill", "1", "Refill active weapon magazin
 CfgVar insdm_auto_slot("auto_slot", "1", "Auto-assign unassigned human joiners into a team & squad slot (1=on, 0=off)");
 CfgVar insdm_auto_slot_delay("auto_slot_delay", "3.0", "Seconds before auto-slotting an unassigned joiner");
 CfgVar insdm_instant_weapon_swap("instant_weapon_swap", "1", "Allow immediate weapon swap when choosing from !guns (0=next spawn or while protected)");
+CfgVar insdm_bot_random_loadout("bot_random_loadout", "1", "Bot DM weapon loadout: 0=team default AK/M4, 1=weighted random per spawn, 2=weighted random per bot");
 CfgVar insdm_hud_scoreboard("hud_scoreboard", "1", "Show compact persistent HudMsg scoreboard (1=on, 0=off)");
 CfgVar insdm_cleanup_weapons("cleanup_weapons", "1", "Remove unowned dropped weapons periodically (1=on, 0=off)");
 CfgVar insdm_cleanup_ragdolls("cleanup_ragdolls", "1", "Remove server ragdolls periodically (1=on, 0=off)");
@@ -65,6 +67,7 @@ CfgVar insdm_debug("debug", "0", "Verbose debug logging to server console (1=on,
 
 static char s_szCurrentMap[64] = {0};
 static int  s_nAppliedMode = -1;
+static bool s_bPluginLoaded = false;
 static bool s_bLevelActive = false;
 static bool s_bSpawnLoadPending = false;
 static float s_flLevelStartTime = 0.0f;
@@ -73,6 +76,44 @@ static float s_flLevelStartTime = 0.0f;
 // engine finishes post-spawn initialization, so applying loadout + teleporting
 // on the very next GameFrame guarantees clean weapon switches & collision.
 static bool s_bPendingSpawnSetup[INSDM_MAX_PLAYERS + 1];
+
+static bool ParseDMModeValue(const char *val, int *outMode)
+{
+    if (!val || !val[0] || !outMode) return false;
+    if (strcmp(val, "0") == 0 || _stricmp(val, "off") == 0 ||
+        _stricmp(val, "none") == 0 || _stricmp(val, "disable") == 0)
+    {
+        *outMode = DM_MODE_OFF;
+        return true;
+    }
+    if (strcmp(val, "1") == 0 || _stricmp(val, "tdm") == 0 ||
+        _stricmp(val, "team") == 0)
+    {
+        *outMode = DM_MODE_TDM;
+        return true;
+    }
+    if (strcmp(val, "2") == 0 || _stricmp(val, "ffa") == 0 ||
+        _stricmp(val, "dm") == 0 || _stricmp(val, "freeforall") == 0)
+    {
+        *outMode = DM_MODE_FFA;
+        return true;
+    }
+    return false;
+}
+
+static const char *DMModeNumStr(int mode)
+{
+    if (mode == DM_MODE_TDM) return "1";
+    if (mode == DM_MODE_FFA) return "2";
+    return "0";
+}
+
+static const char *DMModeLabel(int mode)
+{
+    if (mode == DM_MODE_TDM) return "TDM";
+    if (mode == DM_MODE_FFA) return "FFA";
+    return "OFF";
+}
 
 // ---- Config file loader (reads `cfg/ins_dm.cfg` & per-map cfg) -------------
 static void ExecuteCfgFile(const char *relPath)
@@ -106,7 +147,7 @@ static void ExecuteCfgFile(const char *relPath)
             }
         }
 
-        // Accept either `ins_dm set <key> <val>` or `set <key> <val>` or `<key> <val>`
+        // Accept `ins_dm set <key> <val>`, `ins_dm mode <val>`, `set <key> <val>`, or `<key> <val>`
         char tok1[64] = {0}, tok2[64] = {0}, tok3[64] = {0}, tok4[128] = {0};
         int n = sscanf(s, "%63s %63s %63s %127[^\n]", tok1, tok2, tok3, tok4);
         const char *key = NULL;
@@ -114,6 +155,10 @@ static void ExecuteCfgFile(const char *relPath)
         if (n >= 4 && _stricmp(tok1, "ins_dm") == 0 && _stricmp(tok2, "set") == 0)
         {
             key = tok3; val = tok4;
+        }
+        else if (n >= 3 && _stricmp(tok1, "ins_dm") == 0 && _stricmp(tok2, "mode") == 0)
+        {
+            key = "mode"; val = tok3;
         }
         else if (n >= 3 && _stricmp(tok1, "set") == 0)
         {
@@ -138,8 +183,25 @@ static void ExecuteCfgFile(const char *relPath)
             CfgVar *v = CfgFind(key);
             if (v)
             {
-                v->SetValue(cleanVal);
-                applied++;
+                if (v == &insdm_mode)
+                {
+                    int parsedMode = DM_MODE_OFF;
+                    if (ParseDMModeValue(cleanVal, &parsedMode))
+                    {
+                        v->SetValue(DMModeNumStr(parsedMode));
+                        applied++;
+                    }
+                    else
+                    {
+                        Msg("[ins_dm] Ignoring invalid mode '%s' in %s (use 0|off, 1|tdm, or 2|ffa)\n",
+                            cleanVal, relPath);
+                    }
+                }
+                else
+                {
+                    v->SetValue(cleanVal);
+                    applied++;
+                }
             }
         }
     }
@@ -182,6 +244,20 @@ static void SyncModeTransition(bool announce)
 }
 
 // ---- Single `ins_dm` console command ---------------------------------------
+static bool ApplyModeSetting(const char *val, bool announce)
+{
+    int parsedMode = DM_MODE_OFF;
+    if (!ParseDMModeValue(val, &parsedMode))
+    {
+        Msg("[ins_dm] Invalid mode '%s'. Use 0|off, 1|tdm, or 2|ffa.\n", val ? val : "");
+        return false;
+    }
+    insdm_mode.SetValue(DMModeNumStr(parsedMode));
+    Msg("[ins_dm] mode = %s (%d)\n", DMModeLabel(parsedMode), parsedMode);
+    SyncModeTransition(announce);
+    return true;
+}
+
 static void InsDM_ConCommand()
 {
     if (!g_pEngine) return;
@@ -190,7 +266,8 @@ static void InsDM_ConCommand()
     {
         Msg("ins_dm %s — Team Deathmatch & Free-for-All plugin\n"
             "Usage:\n"
-            "  ins_dm set <key> <val>                 Set a tunable (e.g. ins_dm set mode 1|2|0)\n"
+            "  ins_dm mode <off|tdm|ffa|0|1|2>        Switch mode (or query current mode)\n"
+            "  ins_dm set <key> <val>                 Set a tunable (e.g. ins_dm set mode ffa)\n"
             "  ins_dm get <key>                       Query a tunable\n"
             "  ins_dm list                            List all tunables\n"
             "  ins_dm status                          Show live match & spawn status\n"
@@ -204,17 +281,32 @@ static void InsDM_ConCommand()
     }
 
     const char *sub = g_pEngine->Cmd_Argv(1);
-    if (_stricmp(sub, "set") == 0)
+    if (_stricmp(sub, "mode") == 0)
+    {
+        if (argc < 3)
+        {
+            int cur = insdm_mode.GetInt();
+            Msg("[ins_dm] mode = %s (%d) (use: ins_dm mode off|tdm|ffa)\n", DMModeLabel(cur), cur);
+            return;
+        }
+        ApplyModeSetting(g_pEngine->Cmd_Argv(2), true);
+    }
+    else if (_stricmp(sub, "set") == 0)
     {
         if (argc < 4) { Msg("[ins_dm] Usage: ins_dm set <key> <value>\n"); return; }
         const char *key = g_pEngine->Cmd_Argv(2);
         const char *val = g_pEngine->Cmd_Argv(3);
         CfgVar *v = CfgFind(key);
         if (!v) { Msg("[ins_dm] Unknown setting '%s'. Run 'ins_dm list'.\n", key); return; }
-        v->SetValue(val);
-        Msg("[ins_dm] %s = %s\n", v->Name(), v->GetString());
-        if (_stricmp(key, "mode") == 0)
-            SyncModeTransition(true);
+        if (v == &insdm_mode)
+        {
+            ApplyModeSetting(val, true);
+        }
+        else
+        {
+            v->SetValue(val);
+            Msg("[ins_dm] %s = %s\n", v->Name(), v->GetString());
+        }
     }
     else if (_stricmp(sub, "get") == 0)
     {
@@ -561,17 +653,22 @@ public:
             g_pGameEventManager->AddListener(this, "round_reset", true);
         }
 
+        s_bPluginLoaded = true;
         Msg("[ins_dm] Loaded v%s (mode=%d)\n", INSDM_VERSION, insdm_mode.GetInt());
         return true;
     }
 
     virtual void Unload(void)
     {
+        s_bPluginLoaded = false;
         if (g_pGameEventManager)
             g_pGameEventManager->RemoveListener(this);
 
         if (s_bLevelActive)
+        {
             DM_SetObjectivesHidden(false);
+            DM_SetFFMsgSuppressed(false);
+        }
         UninstallChatCommandHooks();
         DM_HooksUninstallAll();
         DM_SpawnsReset();
@@ -836,6 +933,51 @@ public:
 
 static CInsDMPlugin g_InsDMPlugin;
 
+// ---- Read-only cross-plugin state interface (INSDM_State001) ---------------
+static int DMState_GetMode()
+{
+    if (!s_bPluginLoaded)
+        return INSDM_STATE_MODE_OFF;
+    int m = insdm_mode.GetInt();
+    if (m < INSDM_STATE_MODE_OFF || m > INSDM_STATE_MODE_FFA)
+        return INSDM_STATE_MODE_OFF;
+    return m;
+}
+
+static int DMState_GetMatchPhase()
+{
+    if (!s_bPluginLoaded || insdm_mode.GetInt() == DM_MODE_OFF)
+        return INSDM_STATE_PHASE_IDLE;
+    return DM_MatchGetState().phase;
+}
+
+static int DMState_GetAllowExplosives()
+{
+    return insdm_allow_explosives.GetBool() ? 1 : 0;
+}
+
+static int DMState_GetRefillOnKill()
+{
+    return insdm_refill_on_kill.GetBool() ? 1 : 0;
+}
+
+static int DMState_IsSpawnProtected(int entIndex)
+{
+    if (!s_bPluginLoaded || insdm_mode.GetInt() == DM_MODE_OFF)
+        return 0;
+    return DM_IsSpawnProtected(entIndex) ? 1 : 0;
+}
+
+static InsDMStateV1 s_DMStateAPI = {
+    INSDM_STATE_ABI_VERSION,
+    (int)sizeof(InsDMStateV1),
+    DMState_GetMode,
+    DMState_GetMatchPhase,
+    DMState_GetAllowExplosives,
+    DMState_GetRefillOnKill,
+    DMState_IsSpawnProtected
+};
+
 // ---- Hand-rolled CreateInterface (standalone VSP, no MetaMod required) -----
 #ifdef _LINUX
   #define VSP_EXPORT extern "C" __attribute__((visibility("default")))
@@ -849,6 +991,16 @@ VSP_EXPORT void *CreateInterface(const char *pName, int *pReturnCode)
     {
         if (pReturnCode) *pReturnCode = IFACE_OK;
         return static_cast<IServerPluginCallbacks *>(&g_InsDMPlugin);
+    }
+    if (pName && strcmp(pName, INSDM_STATE_INTERFACE_VERSION) == 0)
+    {
+        if (!s_bPluginLoaded)
+        {
+            if (pReturnCode) *pReturnCode = IFACE_FAILED;
+            return NULL;
+        }
+        if (pReturnCode) *pReturnCode = IFACE_OK;
+        return &s_DMStateAPI;
     }
     if (pReturnCode) *pReturnCode = IFACE_FAILED;
     return NULL;

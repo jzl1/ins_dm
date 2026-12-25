@@ -230,6 +230,8 @@ static void SyncModeTransition(bool announce)
         DM_HooksInstallIfReady();
         DM_DisableMapBarriers();
         DM_SetObjectivesHidden(true);
+        DM_ClearAllSquadObjOrders(true);
+        DM_SendClearPlayerStatus(0);
         if (DM_SpawnsCount() == 0 && s_szCurrentMap[0])
             DM_SpawnsLoadForMap(s_szCurrentMap);
     }
@@ -774,6 +776,8 @@ public:
             DM_RelocatePlayerToBestSpawn(i, mode);
             DM_LoadoutApplyToPlayer(i);
             DM_GrantSpawnProtection(i, insdm_spawn_protection.GetFloat());
+            if (!DM_IsClientBot(i))
+                DM_SendClearObjOrder(i);
         }
 
         // Auto-slot idle joiners, process individual respawns, and tick match/HUD/cleanup

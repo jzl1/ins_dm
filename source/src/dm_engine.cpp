@@ -242,15 +242,19 @@ struct SavedObjectiveState
 
 static SavedObjectiveState s_savedObjectives[32];
 static int                 s_savedObjectiveCount = 0;
+static bool                s_bSavedUsingObj = false;
+static unsigned char       s_origUsingObj = 1;
 
 static char s_szTeamName[4][32] = { "Unassigned", "Team 1", "Team 2", "Spectator" };
 
 // ---- Usermessage IDs -------------------------------------------------------
-static int s_umTextMsg  = -1;
-static int s_umHudMsg   = -1;
-static int s_umShowMenu = -1;
-static int s_umHintText = -1;
-static int s_umSayText  = -1;
+static int s_umTextMsg      = -1;
+static int s_umHudMsg       = -1;
+static int s_umShowMenu     = -1;
+static int s_umHintText     = -1;
+static int s_umSayText      = -1;
+static int s_umObjOrder     = -1;
+static int s_umPlayerStatus = -1;
 
 // ---- GameRules resolution --------------------------------------------------
 static bool ResolveGameRulesGlobal()
@@ -646,11 +650,83 @@ void DM_SetTeamScore(int teamNum, int score)
     }
 }
 
-// ---- Objective HUD visibility control --------------------------------------
+// ---- Objective HUD visibility & capture/order suppression ------------------
 void DM_ResetSavedObjectives()
 {
     memset(s_savedObjectives, 0, sizeof(s_savedObjectives));
     s_savedObjectiveCount = 0;
+    s_bSavedUsingObj = false;
+    s_origUsingObj = 1;
+}
+
+void DM_ClearAllSquadObjOrders(bool forceBroadcast)
+{
+    if (!g_pEngine) return;
+    int maxEnts = g_pEngine->GetEntityCount();
+    bool clearedAny = false;
+
+    for (int i = 1; i < maxEnts; i++)
+    {
+        edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
+        if (!ed || ed->IsFree()) continue;
+        IServerNetworkable *net = ed->GetNetworkable();
+        if (!net) continue;
+        ServerClass *sc = net->GetServerClass();
+        if (!sc || !sc->GetName() || strcmp(sc->GetName(), "CINSSquad") != 0)
+            continue;
+
+        IServerUnknown *unk = ed->GetUnknown();
+        CBaseEntity *ent = unk ? unk->GetBaseEntity() : NULL;
+        if (!ent) continue;
+
+        void **pObj = (void **)((char *)ent + INSDM_SQUAD_OBJ_ORDER_OFFSET);
+        if (*pObj != NULL)
+        {
+            *pObj = NULL;
+            clearedAny = true;
+        }
+    }
+
+    if (clearedAny || forceBroadcast)
+        DM_SendClearObjOrder(0);
+}
+
+void DM_ClearAllPlayerCurrentObjectives()
+{
+    if (!g_pGlobals || !g_pEngine) return;
+    int maxCli = g_pGlobals->maxClients;
+    if (maxCli > INSDM_MAX_PLAYERS) maxCli = INSDM_MAX_PLAYERS;
+
+    for (int i = 1; i <= maxCli; i++)
+    {
+        if (!DM_IsClientInGame(i)) continue;
+        edict_t *ed = DM_GetPlayerEdict(i);
+        CBaseEntity *pPlayer = DM_GetBaseEntity(i);
+        if (!ed || !pPlayer) continue;
+
+        void **pCurObj = (void **)((char *)pPlayer + INSDM_PLAYER_CURRENT_OBJ_OFFSET);
+        int *pStatusType = (int *)((char *)pPlayer + INSDM_PLAYER_STATUS_TYPE_OFFSET);
+        int *pStatusId = (int *)((char *)pPlayer + INSDM_PLAYER_STATUS_ID_OFFSET);
+
+        bool dirty = false;
+        if (*pCurObj != NULL)
+        {
+            *pCurObj = NULL;
+            dirty = true;
+        }
+        if (*pStatusType != 0 || *pStatusId != 0)
+        {
+            *pStatusType = 0;
+            *pStatusId = 0;
+            dirty = true;
+        }
+        if (dirty)
+        {
+            DM_MarkEdictChanged(ed);
+            if (!DM_IsClientBot(i))
+                DM_SendClearPlayerStatus(i);
+        }
+    }
 }
 
 static SavedObjectiveState *FindOrSaveObjective(int entIndex, CBaseEntity *ent)
@@ -729,6 +805,37 @@ void DM_SetObjectivesHidden(bool hide)
 
     if (changedCount > 0)
         Msg("[ins_dm] %s %d map objectives on HUD\n", hide ? "Hid" : "Restored", changedCount);
+
+    // Also toggle CINSRules::m_bUsingObjectives (+0x10) so CINSObjective::TouchHook /
+    // IsCapturable() stops setting CINSPlayer::m_pCurrentObjective (which drives
+    // the client CHUDActionBar "captured Objective ..." progress bar) and
+    // DefaultOrderRollout() stops re-assigning "Attack Objective ..." squad orders.
+    void *rules = DM_GetGameRules();
+    if (rules)
+    {
+        unsigned char *pUsingObj = (unsigned char *)((char *)rules + INSDM_RULES_USING_OBJECTIVES_OFFSET);
+        if (hide)
+        {
+            if (!s_bSavedUsingObj)
+            {
+                s_origUsingObj = *pUsingObj;
+                s_bSavedUsingObj = true;
+            }
+            if (*pUsingObj != 0)
+                *pUsingObj = 0;
+        }
+        else if (s_bSavedUsingObj)
+        {
+            *pUsingObj = s_origUsingObj;
+            s_bSavedUsingObj = false;
+        }
+    }
+
+    if (hide)
+    {
+        DM_ClearAllPlayerCurrentObjectives();
+        DM_ClearAllSquadObjOrders(false);
+    }
 }
 
 const char *DM_GetTeamDisplayName(int teamNum)
@@ -1067,14 +1174,16 @@ private:
 void DM_ResolveUserMessages()
 {
     // Exact registration indices verified in both server_i486.so
-    // (_Z20RegisterUserMessagesv) and client.dll (sub_101580B0).
-    s_umSayText  = 0;
-    s_umTextMsg  = 1;
-    s_umHudMsg   = 3;
-    s_umShowMenu = 4;
-    s_umHintText = 15;
-    Msg("[ins_dm] UserMessages ready: SayText=%d TextMsg=%d HudMsg=%d ShowMenu=%d HintText=%d\n",
-        s_umSayText, s_umTextMsg, s_umHudMsg, s_umShowMenu, s_umHintText);
+    // (_Z20RegisterUserMessagesv) and server.dll (sub_101353F0) / client.dll (sub_101580B0).
+    s_umSayText      = 0;
+    s_umTextMsg      = 1;
+    s_umHudMsg       = 3;
+    s_umShowMenu     = 4;
+    s_umHintText     = 15;
+    s_umObjOrder     = 25;
+    s_umPlayerStatus = 33;
+    Msg("[ins_dm] UserMessages ready: SayText=%d TextMsg=%d HudMsg=%d ShowMenu=%d HintText=%d ObjOrder=%d PlayerStatus=%d\n",
+        s_umSayText, s_umTextMsg, s_umHudMsg, s_umShowMenu, s_umHintText, s_umObjOrder, s_umPlayerStatus);
 }
 
 static void SendTextMsgDest(int clientOrZeroForAll, int dest, const char *msg)
@@ -1183,6 +1292,35 @@ void DM_SendShowMenu(int client, int validSlotsMask, int displayTimeSec, bool ne
     bf->WriteChar(displayTimeSec);
     bf->WriteByte(needMore ? 1 : 0);
     bf->WriteString(text);
+    g_pEngine->MessageEnd();
+}
+
+void DM_SendClearObjOrder(int clientOrZeroForAll)
+{
+    if (!g_pEngine || s_umObjOrder < 0) return;
+    CDMRecipientFilter filter;
+    if (clientOrZeroForAll > 0) filter.AddClient(clientOrZeroForAll);
+    else filter.AddAllHumans();
+    if (filter.GetRecipientCount() <= 0) return;
+
+    bf_write *bf = g_pEngine->UserMessageBegin(&filter, s_umObjOrder);
+    if (!bf) return;
+    bf->WriteByte(0xFF); // -1 = no objective order (clears "Attack Objective X" in CHUDHeader)
+    g_pEngine->MessageEnd();
+}
+
+void DM_SendClearPlayerStatus(int clientOrZeroForAll)
+{
+    if (!g_pEngine || s_umPlayerStatus < 0) return;
+    CDMRecipientFilter filter;
+    if (clientOrZeroForAll > 0) filter.AddClient(clientOrZeroForAll);
+    else filter.AddAllHumans();
+    if (filter.GetRecipientCount() <= 0) return;
+
+    bf_write *bf = g_pEngine->UserMessageBegin(&filter, s_umPlayerStatus);
+    if (!bf) return;
+    bf->WriteByte(0);
+    bf->WriteByte(0);
     g_pEngine->MessageEnd();
 }
 

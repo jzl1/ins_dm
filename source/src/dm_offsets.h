@@ -69,13 +69,30 @@
 #endif
 
 // ---- CINSPlayer member field offsets ---------------------------------------
-// Verified in server_i486.i64 (CanSendFFMessage @ 0x6bebde / ExtendFFMessage @ 0x6bec00)
-// and server.i64 (CanSendFFMessage @ 0x1010c6e0 / OnTakeDamage_Alive @ 0x10113200):
-//   float m_flNextFFMessage: CanSendFFMessage returns (curtime >= m_flNextFFMessage)
+// Verified in server_i486.i64 & server.i64 (consistent +20B Linux vs Windows delta):
+//   int           m_iStatusType       (SetStatus @ 0x6bde08 / 0x1010c3c0)
+//   int           m_iStatusID         (SetStatus @ 0x6bde08 / 0x1010c3c0)
+//   CINSObjective *m_pCurrentObjective (SetCurrentObjective @ 0x6be006 / 0x1010f640)
+//   float         m_flNextFFMessage   (CanSendFFMessage @ 0x6bebde / 0x1010c6e0)
 #ifdef _LINUX
+  #define INSDM_PLAYER_STATUS_TYPE_OFFSET          0xB30
+  #define INSDM_PLAYER_STATUS_ID_OFFSET            0xB34
+  #define INSDM_PLAYER_CURRENT_OBJ_OFFSET          0xB38
   #define INSDM_PLAYER_NEXT_FF_MSG_OFFSET          0x10E8
 #else
+  #define INSDM_PLAYER_STATUS_TYPE_OFFSET          0xB1C
+  #define INSDM_PLAYER_STATUS_ID_OFFSET            0xB20
+  #define INSDM_PLAYER_CURRENT_OBJ_OFFSET          0xB24
   #define INSDM_PLAYER_NEXT_FF_MSG_OFFSET          0x10D4
+#endif
+
+// ---- CINSSquad member field offsets ----------------------------------------
+// Verified in server_i486.i64 (CINSSquad::ResetObjOrders @ 0x536972)
+// and server.i64 (sub_10019A90): CObjOrder m_ObjOrders (CINSObjective * pointer)
+#ifdef _LINUX
+  #define INSDM_SQUAD_OBJ_ORDER_OFFSET             0x43C
+#else
+  #define INSDM_SQUAD_OBJ_ORDER_OFFSET             0x428
 #endif
 
 // ---- CWeaponBallisticBase / CBaseCombatWeapon vtable slots -----------------
@@ -96,7 +113,9 @@
 #endif
 
 // ---- CINSRules / CRunningMode field offsets --------------------------------
-// Verified in server_i486.i64 (CRunningMode::Think @ 0x521e54) & ins_utilities:
+// Verified in server_i486.i64 (IsUsingObjectives @ 0x51e9bc, CRunningMode::Think @ 0x521e54)
+// and server.i64 (sub_10009890):
+#define INSDM_RULES_USING_OBJECTIVES_OFFSET        0x10
 #ifdef _LINUX
   #define INSDM_RULES_MODE_INDEX_OFFSET            0xD4
   #define INSDM_RULES_MODE_TABLE_OFFSET            0xD8

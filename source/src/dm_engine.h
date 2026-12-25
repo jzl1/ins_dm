@@ -70,10 +70,12 @@ void         DM_SetTeamScore(int teamNum, int score);
 const char  *DM_GetTeamDisplayName(int teamNum);
 void         DM_LoadTeamNamesFromImc(const char *mapName);
 
-// ---- Objective visibility & edict dirty marking ----------------------------
+// ---- Objective visibility, capture bar & squad order suppression -----------
 void DM_MarkEdictChanged(edict_t *ed);
 void DM_ResetSavedObjectives();
 void DM_SetObjectivesHidden(bool hide);
+void DM_ClearAllSquadObjOrders(bool forceBroadcast);
+void DM_ClearAllPlayerCurrentObjectives();
 
 // ---- Player actions (virtual calls) ----------------------------------------
 bool         DM_AcceptInput(CBaseEntity *pEnt, const char *szInput);
@@ -96,6 +98,8 @@ void DM_SendHudMsg(int clientOrZeroForAll, int channel,
                    float fadeIn, float fadeOut, float holdTime,
                    const char *msg);
 void DM_SendShowMenu(int client, int validSlotsMask, int displayTimeSec, bool needMore, const char *text);
+void DM_SendClearObjOrder(int clientOrZeroForAll);
+void DM_SendClearPlayerStatus(int clientOrZeroForAll);
 
 // ---- Server ConVar save/override/restore -----------------------------------
 void DM_SetSavedConVarInt(const char *name, int value);

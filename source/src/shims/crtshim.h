@@ -166,6 +166,13 @@ char*  __cdecl _strlwr(char*);
 #define strupr _strupr
 #define strlwr _strlwr
 
+#ifndef abs
+static inline int abs(int x) { return (x < 0) ? -x : x; }
+#endif
+#ifndef labs
+static inline long labs(long x) { return (x < 0) ? -x : x; }
+#endif
+
 // ---- misc -------------------------------------------------------------------
 void   __cdecl abort(void);
 void   __cdecl exit(int);

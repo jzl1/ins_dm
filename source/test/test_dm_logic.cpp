@@ -38,6 +38,67 @@ static void TestConfigSpawns()
     CHECK(pts[2].source == DMSPAWN_CONFIG && fabs(pts[2].yaw - 180.0f) < 0.01f, "spawn 2 raw format");
 }
 
+struct NavBufBuilder
+{
+    unsigned char data[2048];
+    size_t len;
+
+    NavBufBuilder() : len(0) {}
+    void Put(const void *src, size_t n) { memcpy(data + len, src, n); len += n; }
+    void U32(unsigned int v)   { Put(&v, 4); }
+    void U16(unsigned short v) { Put(&v, 2); }
+    void U8(unsigned char v)   { Put(&v, 1); }
+    void F32(float v)          { Put(&v, 4); }
+
+    void AddV9Area(unsigned int id, unsigned short attr,
+                   float loX, float loY, float loZ,
+                   float hiX, float hiY, float hiZ)
+    {
+        U32(id);
+        U16(attr);
+        F32(loX); F32(loY); F32(loZ);
+        F32(hiX); F32(hiY); F32(hiZ);
+        F32(loZ); F32(hiZ); // neZ, swZ
+        for (int d = 0; d < 4; d++) U32(0); // 4-dir connections
+        U8(0);  // hiding spots
+        U8(0);  // approach areas
+        U32(0); // encounter paths
+        U16(0); // place index (v5+)
+        U32(0); U32(0); // ladders up/down (v7+)
+        F32(0.0f); F32(0.0f); // earliest occupy times (v8+)
+    }
+};
+
+static void TestSyntheticNavParsing()
+{
+    NavBufBuilder nb;
+    nb.U32(0xFEEDFACEu); // magic
+    nb.U32(9u);          // version 9
+    nb.U32(12345u);      // bsp size
+    nb.U16(0u);          // place count
+    nb.U32(5u);          // area count
+
+    // 1. Valid open area -> accepted at (50, 50, 12)
+    nb.AddV9Area(1, 0x00, 0.0f, 0.0f, 0.0f, 100.0f, 100.0f, 0.0f);
+    // 2. Crouch-only area -> filtered out
+    nb.AddV9Area(2, 0x01, 300.0f, 0.0f, 0.0f, 400.0f, 100.0f, 0.0f);
+    // 3. Too-small area (20x20 < 48) -> filtered out
+    nb.AddV9Area(3, 0x00, 600.0f, 0.0f, 0.0f, 620.0f, 20.0f, 0.0f);
+    // 4. Valid area too close to area 1 (center 110,50 -> dist 60 < 160) -> deduplicated
+    nb.AddV9Area(4, 0x00, 60.0f, 0.0f, 0.0f, 160.0f, 100.0f, 0.0f);
+    // 5. Distant valid area -> accepted at (450, 450, 22)
+    nb.AddV9Area(5, 0x00, 400.0f, 400.0f, 10.0f, 500.0f, 500.0f, 10.0f);
+
+    DMSpawnPoint pts[16];
+    int n = DM_ParseNavSpawnsFromBuffer(nb.data, nb.len, pts, 16, 160.0f);
+    CHECK(n == 2, "synthetic v9 .nav yields 2 filtered & spaced spawns");
+    CHECK(n >= 1 && fabs(pts[0].x - 50.0f) < 0.01f && fabs(pts[0].y - 50.0f) < 0.01f && fabs(pts[0].z - 12.0f) < 0.01f,
+          "synthetic spawn 0 center + 12u lift");
+    CHECK(n >= 2 && fabs(pts[1].x - 450.0f) < 0.01f && fabs(pts[1].y - 450.0f) < 0.01f && fabs(pts[1].z - 22.0f) < 0.01f,
+          "synthetic spawn 1 center + 12u lift");
+    CHECK(n >= 1 && pts[0].source == DMSPAWN_NAV, "synthetic nav spawn source tag");
+}
+
 static void TestRealNavParsing()
 {
     const char *paths[] = {
@@ -65,7 +126,8 @@ static void TestRealNavParsing()
         CHECK(pts[0].source == DMSPAWN_NAV, "nav spawn source tag");
         tested++;
     }
-    CHECK(tested > 0, "at least one real .nav file tested");
+    if (tested == 0)
+        printf("  [nav] local navmesh fixtures not present; skipping real .nav check\n");
 }
 
 static void TestSpawnScoring()
@@ -237,6 +299,7 @@ int main()
 {
     printf("Running ins_dm native unit tests...\n");
     TestConfigSpawns();
+    TestSyntheticNavParsing();
     TestRealNavParsing();
     TestSpawnScoring();
     TestWeaponCatalog();

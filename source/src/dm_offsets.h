@@ -171,8 +171,11 @@
 // ---- Engine constants ------------------------------------------------------
 #define INSDM_MAX_PLAYERS                          64
 #define INSDM_VERSION_NUM                          "0.1.0"
+#ifndef INSDM_VERSION_SUFFIX
+  #define INSDM_VERSION_SUFFIX                     ""
+#endif
 #ifdef BUILD_TIMESTAMP
-  #define INSDM_VERSION INSDM_VERSION_NUM " (" BUILD_TIMESTAMP ")"
+  #define INSDM_VERSION INSDM_VERSION_NUM INSDM_VERSION_SUFFIX " (" BUILD_TIMESTAMP ")"
 #else
-  #define INSDM_VERSION INSDM_VERSION_NUM " (" __DATE__ " " __TIME__ ")"
+  #define INSDM_VERSION INSDM_VERSION_NUM INSDM_VERSION_SUFFIX " (" __DATE__ " " __TIME__ ")"
 #endif

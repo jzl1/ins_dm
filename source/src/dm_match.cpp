@@ -56,6 +56,13 @@ void DM_MatchStateInit(DMMatchState &st, int mode, float nowTime, float warmupSe
     }
 }
 
+void DM_MatchStateRebaseClock(DMMatchState &st, float nowTime)
+{
+    st.phaseStartTime = nowTime;
+    if (st.phase == DM_PHASE_LIVE)
+        st.matchStartTime = nowTime;
+}
+
 void DM_MatchStateRecordKill(DMMatchState &st, int attacker, int victim,
                              int attackerTeam, int victimTeam)
 {
@@ -225,10 +232,12 @@ int DM_MatchStateEvaluateWin(DMMatchState &st, int maxClients,
 
 static DMMatchState s_match;
 static char         s_currentMap[64] = {0};
+static char         s_szWinnerBanner[96] = {0};
 static float        s_nextHudTime = 0.0f;
 static float        s_nextCleanupTime = 0.0f;
 static bool         s_mapChangeIssued = false;
 static bool         s_scoreboardSyncDirty = false;
+static bool         s_bNeedsFirstFrameClockSync = false;
 static int          s_off_WeaponOwner = -1;
 
 static void SyncAllPlayerScoreboardKD()
@@ -262,14 +271,16 @@ static bool PickNextMap(char *outMap, size_t outSize)
     if (!outMap || outSize == 0) return false;
     outMap[0] = 0;
 
-    // 1. Respect SourceMod sm_nextmap if loaded and valid
+    // 1. Respect SourceMod sm_nextmap if loaded, valid, and not stuck on the current map
     if (g_pCVar)
     {
         ConVar *cvNext = g_pCVar->FindVar("sm_nextmap");
         if (cvNext)
         {
             const char *val = cvNext->GetString();
-            if (IsSafeMapToken(val) && g_pEngine && g_pEngine->IsMapValid(val))
+            if (IsSafeMapToken(val) &&
+                (!s_currentMap[0] || _stricmp(val, s_currentMap) != 0) &&
+                g_pEngine && g_pEngine->IsMapValid(val))
             {
                 strncpy(outMap, val, outSize - 1);
                 outMap[outSize - 1] = 0;
@@ -340,29 +351,51 @@ static bool PickNextMap(char *outMap, size_t outSize)
 
 static void AnnounceMatchEnd()
 {
+    // Stop any queued respawns and refresh the HUD banner immediately on next tick
+    DM_ClearAllRespawns();
+    s_nextHudTime = 0.0f;
+
     char header[160];
+    s_szWinnerBanner[0] = 0;
     if (s_match.mode == DM_MODE_TDM)
     {
         const char *n1 = DM_GetTeamDisplayName(INS_TEAM_ONE);
         const char *n2 = DM_GetTeamDisplayName(INS_TEAM_TWO);
         if (s_match.winnerId == INS_TEAM_ONE)
-            _snprintf(header, sizeof(header), "[DM] %s WIN! (%d - %d)",
+        {
+            _snprintf(s_szWinnerBanner, sizeof(s_szWinnerBanner), "%s WIN! (%d - %d)",
                       n1, s_match.teamScore[INS_TEAM_ONE], s_match.teamScore[INS_TEAM_TWO]);
+            _snprintf(header, sizeof(header), "[DM] %s", s_szWinnerBanner);
+        }
         else if (s_match.winnerId == INS_TEAM_TWO)
-            _snprintf(header, sizeof(header), "[DM] %s WIN! (%d - %d)",
+        {
+            _snprintf(s_szWinnerBanner, sizeof(s_szWinnerBanner), "%s WIN! (%d - %d)",
                       n2, s_match.teamScore[INS_TEAM_TWO], s_match.teamScore[INS_TEAM_ONE]);
+            _snprintf(header, sizeof(header), "[DM] %s", s_szWinnerBanner);
+        }
         else
-            _snprintf(header, sizeof(header), "[DM] MATCH DRAW! (%d - %d)",
+        {
+            _snprintf(s_szWinnerBanner, sizeof(s_szWinnerBanner), "MATCH DRAW! (%d - %d)",
                       s_match.teamScore[INS_TEAM_ONE], s_match.teamScore[INS_TEAM_TWO]);
+            _snprintf(header, sizeof(header), "[DM] %s", s_szWinnerBanner);
+        }
     }
     else
     {
         if (s_match.winnerId > 0)
+        {
+            _snprintf(s_szWinnerBanner, sizeof(s_szWinnerBanner), "%s WINS (%d kills)",
+                      DM_GetPlayerName(s_match.winnerId), s_match.kills[s_match.winnerId]);
             _snprintf(header, sizeof(header), "[FFA] %s WINS with %d kills!",
                       DM_GetPlayerName(s_match.winnerId), s_match.kills[s_match.winnerId]);
+        }
         else
+        {
+            _snprintf(s_szWinnerBanner, sizeof(s_szWinnerBanner), "MATCH DRAW!");
             _snprintf(header, sizeof(header), "[FFA] MATCH ENDED IN A DRAW!");
+        }
     }
+    s_szWinnerBanner[sizeof(s_szWinnerBanner) - 1] = 0;
     header[sizeof(header) - 1] = 0;
     DM_SendChat(0, header);
     DM_SendCenterText(0, header);
@@ -437,8 +470,11 @@ static void RefreshHudScoreboard()
     {
         int rem = (int)(insdm_intermission_time.GetFloat() - (now - s_match.phaseStartTime));
         if (rem < 0) rem = 0;
-        char msg[160];
-        _snprintf(msg, sizeof(msg), "[ MATCH COMPLETE ]\nNext map in %ds", rem);
+        char msg[192];
+        if (s_szWinnerBanner[0])
+            _snprintf(msg, sizeof(msg), "[ MATCH COMPLETE ]\n%s  |  Next map in %ds", s_szWinnerBanner, rem);
+        else
+            _snprintf(msg, sizeof(msg), "[ MATCH COMPLETE ]\nNext map in %ds", rem);
         msg[sizeof(msg) - 1] = 0;
         SendShadowedHudBanner(0, kBannerY, 80, 255, 110, msg);
         return;
@@ -577,6 +613,8 @@ void DM_MatchOnLevelInit(const char *mapName, int mode)
     }
     s_off_WeaponOwner = -1;
     s_mapChangeIssued = false;
+    s_bNeedsFirstFrameClockSync = true;
+    s_szWinnerBanner[0] = 0;
     s_nextHudTime = 0.0f;
     s_nextCleanupTime = 0.0f;
     DM_MatchReset(mode, false);
@@ -590,6 +628,7 @@ void DM_MatchReset(int mode, bool announce)
 
     DM_MatchStateInit(s_match, mode, now, warmup);
     s_mapChangeIssued = false;
+    s_szWinnerBanner[0] = 0;
     s_nextHudTime = now + 0.5f;
     s_nextCleanupTime = now + insdm_cleanup_interval.GetFloat();
 
@@ -644,6 +683,19 @@ void DM_MatchTick()
 {
     if (s_match.mode == DM_MODE_OFF || !g_pGlobals) return;
     float now = g_pGlobals->curtime;
+    float cleanInt = insdm_cleanup_interval.GetFloat();
+
+    // Rebase match/HUD/cleanup clocks on the first simulated frame after a map
+    // change (or if curtime ever resets backwards from the previous map's uptime).
+    if (s_bNeedsFirstFrameClockSync ||
+        now < s_match.phaseStartTime ||
+        (s_match.phase == DM_PHASE_LIVE && now < s_match.matchStartTime))
+    {
+        s_bNeedsFirstFrameClockSync = false;
+        DM_MatchStateRebaseClock(s_match, now);
+        s_nextHudTime = now + 0.5f;
+        s_nextCleanupTime = now + (cleanInt > 0.5f ? cleanInt : 8.0f);
+    }
 
     // Warmup -> Live transition
     if (s_match.phase == DM_PHASE_WARMUP)
@@ -676,8 +728,11 @@ void DM_MatchTick()
             char nextMap[64];
             if (PickNextMap(nextMap, sizeof(nextMap)) && g_pEngine)
             {
+                char cmd[128];
+                _snprintf(cmd, sizeof(cmd), "changelevel %s\n", nextMap);
+                cmd[sizeof(cmd) - 1] = 0;
                 Msg("[ins_dm] Rotating to next map: %s\n", nextMap);
-                g_pEngine->ChangeLevel(nextMap, NULL);
+                g_pEngine->ServerCommand(cmd);
             }
         }
     }
@@ -688,6 +743,8 @@ void DM_MatchTick()
         SyncAllPlayerScoreboardKD();
     }
 
+    if (s_nextHudTime > now + 5.0f)
+        s_nextHudTime = now + 0.5f;
     if (now >= s_nextHudTime)
     {
         s_nextHudTime = now + 1.0f;
@@ -695,11 +752,15 @@ void DM_MatchTick()
         RefreshHudScoreboard();
     }
 
-    float cleanInt = insdm_cleanup_interval.GetFloat();
-    if (cleanInt > 0.5f && now >= s_nextCleanupTime)
+    if (cleanInt > 0.5f)
     {
-        s_nextCleanupTime = now + cleanInt;
-        DM_CleanupBattlefieldNow();
+        if (s_nextCleanupTime > now + cleanInt + 5.0f)
+            s_nextCleanupTime = now + cleanInt;
+        if (now >= s_nextCleanupTime)
+        {
+            s_nextCleanupTime = now + cleanInt;
+            DM_CleanupBattlefieldNow();
+        }
     }
 }
 

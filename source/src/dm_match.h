@@ -39,6 +39,7 @@ struct DMMatchState
 
 // Pure testable scoring & win-condition logic
 void DM_MatchStateInit(DMMatchState &st, int mode, float nowTime, float warmupSec);
+void DM_MatchStateRebaseClock(DMMatchState &st, float nowTime);
 void DM_MatchStateRecordKill(DMMatchState &st, int attacker, int victim,
                              int attackerTeam, int victimTeam);
 int  DM_MatchStateEvaluateWin(DMMatchState &st, int maxClients,

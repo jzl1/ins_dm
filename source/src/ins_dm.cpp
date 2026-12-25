@@ -73,6 +73,7 @@ static bool s_bPluginLoaded = false;
 static bool s_bLevelActive = false;
 static bool s_bServerFramesReady = false;
 static bool s_bSpawnLoadPending = false;
+static bool s_bPostCfgConVarsReasserted = false;
 static float s_flLevelStartTime = 0.0f;
 
 // Deferred spawn relocation/equip queue: player_spawn fires right before the
@@ -269,7 +270,21 @@ static bool ApplyModeSetting(const char *val, bool announce)
     }
     insdm_mode.SetValue(DMModeNumStr(parsedMode));
     Msg("[ins_dm] mode = %s (%d)\n", DMModeLabel(parsedMode), parsedMode);
-    SyncModeTransition(announce);
+    if (parsedMode == s_nAppliedMode)
+    {
+        // Re-assert mode ConVars (e.g. ins_forcesquadopen, mp_friendlyfire) without
+        // resetting scores in case server.cfg overwrote them earlier on a map change.
+        DM_ApplyModeConVars(parsedMode);
+        if (parsedMode != DM_MODE_OFF)
+        {
+            DM_SetObjectivesHidden(true);
+            DM_MarkRulesProxyChanged();
+        }
+    }
+    else
+    {
+        SyncModeTransition(announce);
+    }
     return true;
 }
 
@@ -723,6 +738,7 @@ public:
         s_nAppliedMode = -1;
         s_bServerFramesReady = false;
         s_bSpawnLoadPending = true;
+        s_bPostCfgConVarsReasserted = false;
         s_flLevelStartTime = g_pGlobals ? g_pGlobals->curtime : 0.0f;
 
         DM_ResetCachedOffsets();
@@ -749,6 +765,7 @@ public:
         InstallChatCommandHooks();
         s_bLevelActive = true;
         s_bServerFramesReady = false;
+        s_bPostCfgConVarsReasserted = false;
         s_flLevelStartTime = g_pGlobals ? g_pGlobals->curtime : 0.0f;
         if (insdm_mode.GetInt() != DM_MODE_OFF)
         {
@@ -787,9 +804,17 @@ public:
         if (g_pGlobals->curtime < s_flLevelStartTime)
             s_flLevelStartTime = g_pGlobals->curtime;
 
-        // Wait 0.5s after level init before finalizing barrier pass so all entities/triggers exist
+        // Wait 0.5s after level init before finalizing barrier pass and re-asserting
+        // mode ConVars (in case server.cfg overwrote ins_forcesquadopen/mp_friendlyfire)
         if (g_pGlobals->curtime - s_flLevelStartTime >= 0.5f)
+        {
             DM_DisableMapBarriers(s_szCurrentMap, true);
+            if (!s_bPostCfgConVarsReasserted)
+            {
+                s_bPostCfgConVarsReasserted = true;
+                DM_ApplyModeConVars(mode);
+            }
+        }
 
         // Keep reinforcements non-zero & disable native round timer expiry
         DM_KeepRoundAlive();
@@ -947,19 +972,21 @@ public:
         {
             int victim = DM_FindClientByUserId(event->GetInt("userid"));
             int attacker = DM_FindClientByUserId(event->GetInt("attacker"));
+            bool wasLive = (DM_MatchGetState().phase == DM_PHASE_LIVE);
 
             if (victim >= 1 && victim <= INSDM_MAX_PLAYERS)
             {
                 s_bPendingSpawnSetup[victim] = false;
                 DM_BreakSpawnProtection(victim);
-                if (!DM_MatchIsEnded())
-                    DM_SchedulePlayerRespawn(victim, insdm_respawn_delay.GetFloat());
             }
 
-            if (attacker >= 1 && attacker <= INSDM_MAX_PLAYERS && attacker != victim)
+            DM_MatchOnPlayerDeath(attacker, victim);
+
+            if (wasLive && attacker >= 1 && attacker <= INSDM_MAX_PLAYERS && attacker != victim)
                 DM_LoadoutOnPlayerKill(attacker);
 
-            DM_MatchOnPlayerDeath(attacker, victim);
+            if (victim >= 1 && victim <= INSDM_MAX_PLAYERS && !DM_MatchIsEnded())
+                DM_SchedulePlayerRespawn(victim, insdm_respawn_delay.GetFloat());
         }
         else if (strcmp(name, "round_reset") == 0)
         {

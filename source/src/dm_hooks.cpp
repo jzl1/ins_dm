@@ -88,6 +88,7 @@ const char *DM_GetMapBarrierAction(const char *mapName,
 
 #include "dm_offsets.h"
 #include "dm_engine.h"
+#include "dm_match.h"
 #include "cfgvar.h"
 
 extern CfgVar insdm_mode;
@@ -206,6 +207,9 @@ static bool __fastcall Hook_FPlayerCanTakeDamage(void *pThis, void *edx, void *p
     int mode = insdm_mode.GetInt();
     if (mode != DM_MODE_OFF && pPlayer)
     {
+        if (DM_MatchIsEnded())
+            return false;
+
         int victimIdx = DM_EntIndexOfBaseEntity((CBaseEntity *)pPlayer);
         if (victimIdx > 0 && victimIdx <= INSDM_MAX_PLAYERS && DM_IsSpawnProtected(victimIdx))
             return false;

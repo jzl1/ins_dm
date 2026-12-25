@@ -230,6 +230,23 @@ static void TestTDMAndFFAMatchLogic()
     // Timelimit win picks player 2 on tie-breaker
     int twin = DM_MatchStateEvaluateWin(ffa, 16, 75, 10, 960.0f, 900.0f);
     CHECK(twin == 2 && ffa.winnerId == 2, "FFA timelimit tie-breaker picks fewer deaths");
+
+    // Map change curtime reset rebasing (previous map curtime=908s -> new map curtime=0.5s)
+    DMMatchState rebased;
+    DM_MatchStateInit(rebased, DM_MODE_FFA, 908.0f, 0.0f);
+    DM_MatchStateRebaseClock(rebased, 0.5f);
+    CHECK(rebased.phase == DM_PHASE_LIVE && rebased.matchStartTime == 0.5f && rebased.phaseStartTime == 0.5f,
+          "Live match clock rebases cleanly after curtime reset");
+    CHECK(DM_MatchStateEvaluateWin(rebased, 16, 75, 30, 899.0f, 900.0f) == 0,
+          "Rebased live match does not end before timelimit");
+    CHECK(DM_MatchStateEvaluateWin(rebased, 16, 75, 30, 900.5f, 900.0f) == 2,
+          "Rebased live match ends accurately at timelimit");
+
+    DMMatchState warmupRebased;
+    DM_MatchStateInit(warmupRebased, DM_MODE_TDM, 908.0f, 15.0f);
+    DM_MatchStateRebaseClock(warmupRebased, 0.5f);
+    CHECK(warmupRebased.phase == DM_PHASE_WARMUP && warmupRebased.phaseStartTime == 0.5f && warmupRebased.matchStartTime == 0.0f,
+          "Warmup clock rebases phaseStartTime without setting matchStartTime");
 }
 
 static void TestMapBarrierActions()

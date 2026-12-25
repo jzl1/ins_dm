@@ -1572,7 +1572,8 @@ void DM_SetSavedConVarInt(const char *name, int value)
         s_savedConVars[idx].origInt = cv->GetInt();
         s_savedConVars[idx].active = true;
     }
-    cv->SetValue(value);
+    if (cv->GetInt() != value)
+        cv->SetValue(value);
 }
 
 void DM_RestoreAllSavedConVars()

@@ -120,6 +120,7 @@
 // ---- CWeaponBallisticBase / CBaseCombatWeapon vtable slots -----------------
 #ifdef _LINUX
   #define INSDM_VT_WEAPON_GET_WEAPON_ID            180
+  #define INSDM_VT_WEAPON_GET_AMMO_COUNT           186
   #define INSDM_VT_WEAPON_GIVE_CLIP                187
   #define INSDM_VT_WEAPON_SET_CLIP_COUNT           188
   #define INSDM_VT_WEAPON_GIVE_AMMO                189
@@ -129,6 +130,7 @@
   #define INSDM_VT_WEAPON_ON_DEPLOY_READY          241
 #else
   #define INSDM_VT_WEAPON_GET_WEAPON_ID            179
+  #define INSDM_VT_WEAPON_GET_AMMO_COUNT           185
   #define INSDM_VT_WEAPON_GIVE_CLIP                186
   #define INSDM_VT_WEAPON_SET_CLIP_COUNT           187
   #define INSDM_VT_WEAPON_GIVE_AMMO                188
@@ -137,6 +139,10 @@
   #define INSDM_VT_WEAPON_IDLE                     200
   #define INSDM_VT_WEAPON_ON_DEPLOY_READY          240
 #endif
+
+// DT_LocalBallisticWeaponData's "carray" SendProp array has a hard 15-element
+// limit while SendProxyArrayLength_ClipArray returns m_Clips.Count() unclamped.
+#define INSDM_MAX_REFILL_SPARE_CLIPS               12
 
 // ---- CINSRules / CRunningMode field offsets --------------------------------
 // Verified in server_i486.i64 (CINSRules::GetMode @ 0x409a40, CurrentMode @ 0x409a90,

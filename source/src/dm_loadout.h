@@ -45,6 +45,8 @@ const DMWeaponDef *DM_GetWeaponCatalog(int *outCount);
 const DMWeaponDef *DM_FindWeaponById(int weaponId);
 const DMWeaponDef *DM_FindWeaponByName(const char *name);
 int                DM_GetWeaponClipSize(int weaponId);
+int                DM_ResolveActiveWeaponClipCap(int activeWeaponId, int fallbackClipCap);
+bool               DM_ShouldGrantSpareClip(int currentSpareClips, int maxSpareClips);
 int                DM_CollectAllowedWeapons(int slot, bool allowExplosives,
                                             const DMWeaponDef **outList, int maxOut);
 const DMWeaponDef *DM_PickWeightedWeapon(int slot, bool allowExplosives,

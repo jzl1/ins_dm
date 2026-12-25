@@ -340,6 +340,31 @@ static void TestReinforcementTimerSuppression()
           "fallback wave timer is cleared once grace window expires");
 }
 
+static void TestRefillOnKillLogic()
+{
+    CHECK(DM_ResolveActiveWeaponClipCap(14, 200) == 30, "AK-47 uses its own 30-round cap");
+    CHECK(DM_ResolveActiveWeaponClipCap(18, 30) == 20, "FN FAL uses its own 20-round cap");
+    CHECK(DM_ResolveActiveWeaponClipCap(9, 30) == 200, "M249 uses its own 200-round cap");
+    CHECK(DM_ResolveActiveWeaponClipCap(6, 200) == 15, "M9 sidearm uses 15-round cap, not primary fallback");
+    CHECK(DM_ResolveActiveWeaponClipCap(7, 30) == 7, "M1911 sidearm uses 7-round cap");
+    CHECK(DM_ResolveActiveWeaponClipCap(17, 30) == 10, "Makarov sidearm uses 10-round cap");
+    CHECK(DM_ResolveActiveWeaponClipCap(10, 30) == 7, "M1014 shotgun uses 7-shell cap");
+    CHECK(DM_ResolveActiveWeaponClipCap(20, 30) == 6, "TOZ shotgun uses 6-shell cap");
+    CHECK(DM_ResolveActiveWeaponClipCap(0, 30) == 0, "M67 frag grenade skipped");
+    CHECK(DM_ResolveActiveWeaponClipCap(13, 30) == 0, "RGD-5 frag grenade skipped");
+    CHECK(DM_ResolveActiveWeaponClipCap(1, 30) == 0, "M18 smoke grenade skipped");
+    CHECK(DM_ResolveActiveWeaponClipCap(16, 30) == 0, "RPG-7 launcher skipped");
+    CHECK(DM_ResolveActiveWeaponClipCap(999, 25) == 25, "unknown weapon ID falls back to provided cap");
+    CHECK(DM_ResolveActiveWeaponClipCap(-1, 0) == 0, "unknown weapon ID with zero fallback returns 0");
+
+    CHECK(DM_ShouldGrantSpareClip(0, INSDM_MAX_REFILL_SPARE_CLIPS), "0 spare clips grants +1");
+    CHECK(DM_ShouldGrantSpareClip(5, INSDM_MAX_REFILL_SPARE_CLIPS), "5 spare clips grants +1");
+    CHECK(DM_ShouldGrantSpareClip(11, INSDM_MAX_REFILL_SPARE_CLIPS), "11 spare clips grants +1 up to 12");
+    CHECK(!DM_ShouldGrantSpareClip(12, INSDM_MAX_REFILL_SPARE_CLIPS), "12 spare clips hits cap");
+    CHECK(!DM_ShouldGrantSpareClip(15, INSDM_MAX_REFILL_SPARE_CLIPS), "15 spare clips never overflows carray");
+    CHECK(!DM_ShouldGrantSpareClip(-1, INSDM_MAX_REFILL_SPARE_CLIPS), "negative/error count does not grant");
+}
+
 int main()
 {
     printf("Running ins_dm native unit tests...\n");
@@ -352,6 +377,7 @@ int main()
     TestMapBarrierActions();
     TestSpawnProtectionVisualLogic();
     TestReinforcementTimerSuppression();
+    TestRefillOnKillLogic();
     printf("Result: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

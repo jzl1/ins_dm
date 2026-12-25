@@ -25,6 +25,10 @@
 
 #include "dm_engine.h"
 #include "dm_hooks.h"
+#include "dm_loadout.h"
+#include "cfgvar.h"
+
+extern CfgVar insdm_debug;
 
 #ifdef _LINUX
 #include <stdint.h>
@@ -229,7 +233,6 @@ static int s_off_Player_Slot = -1;
 static int s_off_Player_RenderMode = -1;
 static int s_off_Player_ClrRender = -1;
 
-static int s_off_Weapon_Clip = -1;
 static int s_off_Weapon_TimeIdle = -1;
 static int s_off_Weapon_NextPrimaryAttack = -1;
 static int s_off_Weapon_NextSecondaryAttack = -1;
@@ -500,7 +503,6 @@ void DM_ResetCachedOffsets()
     s_off_Player_Slot = -1;
     s_off_Player_RenderMode = -1;
     s_off_Player_ClrRender = -1;
-    s_off_Weapon_Clip = -1;
     s_off_Weapon_TimeIdle = -1;
     s_off_Weapon_NextPrimaryAttack = -1;
     s_off_Weapon_NextSecondaryAttack = -1;
@@ -539,15 +541,6 @@ void DM_RefreshCachedOffsets()
         s_off_Player_Slot = DM_FindSendPropOffset("CINSPlayer", "m_iSlot");
         s_off_Player_RenderMode = DM_FindSendPropOffset("CINSPlayer", "m_nRenderMode");
         s_off_Player_ClrRender = DM_FindSendPropOffset("CINSPlayer", "m_clrRender");
-    }
-
-    if (s_off_Weapon_Clip < 0)
-    {
-        s_off_Weapon_Clip = DM_FindSendPropOffset("CWeaponBallisticBase", "m_iClip");
-        if (s_off_Weapon_Clip < 0)
-            s_off_Weapon_Clip = DM_FindSendPropOffset("CWeaponBallisticBase", "m_iClip1");
-        if (s_off_Weapon_Clip < 0)
-            s_off_Weapon_Clip = DM_FindSendPropOffset("CWeaponINSBase", "m_iClip1");
     }
 }
 
@@ -1229,6 +1222,22 @@ void DM_PlayerRemoveAllWeapons(CBaseEntity *pPlayer)
 #endif
 }
 
+static int WeaponGetAmmoCount(CBaseEntity *pWeapon)
+{
+    if (!pWeapon) return -1;
+    void **vt = *(void ***)pWeapon;
+    if (!vt) return -1;
+#ifdef _LINUX
+    typedef int (*GetAmmoFn)(void *);
+    GetAmmoFn fn = (GetAmmoFn)vt[INSDM_VT_WEAPON_GET_AMMO_COUNT];
+    return fn ? fn(pWeapon) : -1;
+#else
+    typedef int (__thiscall *GetAmmoFn)(void *);
+    GetAmmoFn fn = (GetAmmoFn)vt[INSDM_VT_WEAPON_GET_AMMO_COUNT];
+    return fn ? fn(pWeapon) : -1;
+#endif
+}
+
 static void WeaponGiveClip(CBaseEntity *pWeapon, int clips)
 {
     if (!pWeapon || clips <= 0) return;
@@ -1470,25 +1479,97 @@ void DM_FinishWeaponEquipInstant(CBaseEntity *pPlayer, CBaseEntity *pWeapon)
 #endif
 }
 
-bool DM_RefillActiveWeaponClip(int client, int maxClip)
+bool DM_RefillActiveWeaponClip(int client, int maxClipFallback)
 {
-    if (s_off_Player_ActiveWeapon < 0 || s_off_Weapon_Clip < 0 || maxClip <= 0)
-        return false;
+    edict_t *playerEd = DM_GetPlayerEdict(client);
     CBaseEntity *pPlayer = DM_GetBaseEntity(client);
-    if (!pPlayer) return false;
+    if (!playerEd || !pPlayer) return false;
+
+    if (s_off_Player_ActiveWeapon < 0)
+    {
+        IServerNetworkable *pNet = playerEd->GetNetworkable();
+        ServerClass *pSc = pNet ? pNet->GetServerClass() : NULL;
+        if (pSc && pSc->m_pTable)
+            s_off_Player_ActiveWeapon = FindPropInSendTable(pSc->m_pTable, "m_hActiveWeapon", 0);
+    }
+    if (s_off_Player_ActiveWeapon < 0)
+        return false;
 
     unsigned int handle = *(unsigned int *)((char *)pPlayer + s_off_Player_ActiveWeapon);
     if (handle == 0xFFFFFFFFu) return false;
     int wpnEntIdx = (int)(handle & 0xFFFu);
-    CBaseEntity *pWpn = DM_GetBaseEntity(wpnEntIdx);
+    edict_t *wpnEd = (wpnEntIdx > 0 && g_pEngine) ? g_pEngine->PEntityOfEntIndex(wpnEntIdx) : NULL;
+    if (!wpnEd || wpnEd->IsFree()) return false;
+    IServerUnknown *wpnUnk = wpnEd->GetUnknown();
+    CBaseEntity *pWpn = wpnUnk ? wpnUnk->GetBaseEntity() : NULL;
     if (!pWpn) return false;
 
-    int *pClip = (int *)((char *)pWpn + s_off_Weapon_Clip);
-    if (*pClip < maxClip)
-        *pClip = maxClip;
+    // Resolve ballistic weapon SendProps directly from the active weapon's
+    // concrete ServerClass (live entities never have abstract ServerClass name
+    // "CWeaponBallisticBase"). Non-ballistic weapons (knife, grenades, RPG-7)
+    // lack m_iClip and exit cleanly without touching memory.
+    IServerNetworkable *wpnNet = wpnEd->GetNetworkable();
+    ServerClass *wpnSc = wpnNet ? wpnNet->GetServerClass() : NULL;
+    if (!wpnSc || !wpnSc->m_pTable) return false;
 
-    // Also grant 1 spare magazine so killstreaks don't run dry
-    WeaponGiveClip(pWpn, 1);
+    int offClip = FindPropInSendTable(wpnSc->m_pTable, "m_iClip", 0);
+    if (offClip < 0) return false;
+
+    int activeWpnId = DM_GetWeaponId(pWpn);
+    int maxClip = DM_ResolveActiveWeaponClipCap(activeWpnId, maxClipFallback);
+    if (maxClip <= 0) return false;
+
+    bool dirty = false;
+    int *pClip = (int *)((char *)pWpn + offClip);
+    int beforeClip = *pClip;
+    if (*pClip < maxClip)
+    {
+        *pClip = maxClip;
+        dirty = true;
+    }
+
+    // Re-chamber and recock if the kill used the last chambered round
+    // (m_iClip==0 && m_bChamberedRound==0), so firing works immediately.
+    int offChamber = FindPropInSendTable(wpnSc->m_pTable, "m_bChamberedRound", 0);
+    if (offChamber >= 0)
+    {
+        unsigned char *pChamber = (unsigned char *)pWpn + offChamber;
+        if (*pChamber == 0)
+        {
+            *pChamber = 1;
+            dirty = true;
+        }
+    }
+    int offHammer = FindPropInSendTable(wpnSc->m_pTable, "m_bHammerDown", 0);
+    if (offHammer >= 0)
+    {
+        unsigned char *pHammer = (unsigned char *)pWpn + offHammer;
+        if (*pHammer != 0)
+        {
+            *pHammer = 0;
+            dirty = true;
+        }
+    }
+
+    // Grant 1 spare magazine so killstreaks don't run dry, capped below
+    // DT_LocalBallisticWeaponData's 15-element "carray" SendProp array limit.
+    int spareBefore = WeaponGetAmmoCount(pWpn);
+    bool gaveSpare = false;
+    if (DM_ShouldGrantSpareClip(spareBefore, INSDM_MAX_REFILL_SPARE_CLIPS))
+    {
+        WeaponGiveClip(pWpn, 1);
+        gaveSpare = true;
+        dirty = true;
+    }
+
+    if (dirty)
+        DM_MarkEdictChanged(wpnEd);
+
+    if (insdm_debug.GetBool())
+        Msg("[ins_dm] Refill on kill: client=%d wpnId=%d clip=%d->%d spare=%d%s\n",
+            client, activeWpnId, beforeClip, *pClip, spareBefore,
+            gaveSpare ? "+1" : " (capped)");
+
     return true;
 }
 

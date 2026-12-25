@@ -112,6 +112,24 @@ int DM_GetWeaponClipSize(int weaponId)
     return def ? def->clipSize : 30;
 }
 
+int DM_ResolveActiveWeaponClipCap(int activeWeaponId, int fallbackClipCap)
+{
+    const DMWeaponDef *def = DM_FindWeaponById(activeWeaponId);
+    if (def)
+    {
+        // Grenades and single-shot launchers (RPG-7, id=16) are not magazine weapons.
+        if (def->slot == DMWPN_GRENADE || def->id == 16)
+            return 0;
+        return def->clipSize;
+    }
+    return (fallbackClipCap > 0) ? fallbackClipCap : 0;
+}
+
+bool DM_ShouldGrantSpareClip(int currentSpareClips, int maxSpareClips)
+{
+    return currentSpareClips >= 0 && maxSpareClips > 0 && currentSpareClips < maxSpareClips;
+}
+
 int DM_CollectAllowedWeapons(int slot, bool allowExplosives,
                              const DMWeaponDef **outList, int maxOut)
 {

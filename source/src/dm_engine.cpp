@@ -348,6 +348,92 @@ int DM_FindSendPropOffset(const char *serverClassName, const char *propName)
     return -1;
 }
 
+static SendProp *FindSendPropPtrInTable(SendTable *pTable, const char *propName)
+{
+    if (!pTable || !propName) return NULL;
+    int n = pTable->GetNumProps();
+    for (int i = 0; i < n; i++)
+    {
+        SendProp *prop = pTable->GetProp(i);
+        if (!prop) continue;
+        const char *name = prop->GetName();
+        if (name && strcmp(name, propName) == 0)
+            return prop;
+        if (prop->GetType() == DPT_DataTable && prop->GetDataTable())
+        {
+            SendProp *sub = FindSendPropPtrInTable(prop->GetDataTable(), propName);
+            if (sub) return sub;
+        }
+    }
+    return NULL;
+}
+
+SendProp *DM_FindSendProp(const char *serverClassName, const char *propName)
+{
+    if (!g_pEngine || !propName) return NULL;
+    int maxEnts = g_pEngine->GetEntityCount();
+    for (int i = 1; i < maxEnts; i++)
+    {
+        edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
+        if (!ed || ed->IsFree()) continue;
+        IServerNetworkable *net = ed->GetNetworkable();
+        if (!net) continue;
+        ServerClass *sc = net->GetServerClass();
+        if (!sc || !sc->m_pTable) continue;
+        if (serverClassName)
+        {
+            const char *scName = sc->GetName();
+            const char *dtName = sc->m_pTable->GetName();
+            if ((!scName || strcmp(scName, serverClassName) != 0) &&
+                (!dtName || strcmp(dtName, serverClassName) != 0))
+                continue;
+        }
+        SendProp *found = FindSendPropPtrInTable(sc->m_pTable, propName);
+        if (found)
+            return found;
+    }
+    return NULL;
+}
+
+void DM_MarkRulesProxyChanged()
+{
+    if (!g_pEngine) return;
+    int maxEnts = g_pEngine->GetEntityCount();
+    for (int i = 1; i < maxEnts; i++)
+    {
+        edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
+        if (!ed || ed->IsFree()) continue;
+        IServerNetworkable *net = ed->GetNetworkable();
+        if (!net) continue;
+        ServerClass *sc = net->GetServerClass();
+        if (!sc || !sc->m_pTable) continue;
+        if (FindSendPropPtrInTable(sc->m_pTable, "running_status") != NULL)
+        {
+            DM_MarkEdictChanged(ed);
+            return;
+        }
+    }
+}
+
+void DM_SyncPlayerScoreboardKD(int client, int kills, int deaths)
+{
+    CBaseEntity *pPlayer = DM_GetBaseEntity(client);
+    if (!pPlayer) return;
+    if (kills < 0) kills = 0;
+    if (deaths < 0) deaths = 0;
+
+    char *stats = (char *)pPlayer + INSDM_PLAYER_STATS_OFFSET;
+    char *masked = (char *)pPlayer + INSDM_PLAYER_MASKED_STATS_OFFSET;
+
+    *(int *)(stats + INSDM_GAME_STATS_KILLS_OFFSET) = kills;
+    *(int *)(stats + INSDM_GAME_STATS_FKILLS_OFFSET) = 0;
+    *(int *)(stats + INSDM_GAME_STATS_DEATHS_OFFSET) = deaths;
+
+    // Mirror m_Stats -> m_MaskedStats so CPlayerResource::UpdatePlayerData()
+    // networks live m_iKills even while the player is alive.
+    memcpy(masked, stats, INSDM_GAME_STATS_SIZE);
+}
+
 void DM_ResetCachedOffsets()
 {
     s_off_PlayTeam_TeamNum = -1;

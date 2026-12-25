@@ -26,6 +26,7 @@ extern CfgVar insdm_timelimit;
 extern CfgVar insdm_warmup_time;
 extern CfgVar insdm_intermission_time;
 extern CfgVar insdm_hud_scoreboard;
+extern CfgVar insdm_scoreboard_kd;
 extern CfgVar insdm_cleanup_weapons;
 extern CfgVar insdm_cleanup_ragdolls;
 extern CfgVar insdm_cleanup_interval;
@@ -227,7 +228,22 @@ static char         s_currentMap[64] = {0};
 static float        s_nextHudTime = 0.0f;
 static float        s_nextCleanupTime = 0.0f;
 static bool         s_mapChangeIssued = false;
+static bool         s_scoreboardSyncDirty = false;
 static int          s_off_WeaponOwner = -1;
+
+static void SyncAllPlayerScoreboardKD()
+{
+    if (!g_pGlobals || s_match.mode == DM_MODE_OFF || !insdm_scoreboard_kd.GetBool())
+        return;
+
+    int maxCli = g_pGlobals->maxClients;
+    if (maxCli > INSDM_MAX_PLAYERS) maxCli = INSDM_MAX_PLAYERS;
+    for (int i = 1; i <= maxCli; i++)
+    {
+        if (!DM_IsClientInGame(i)) continue;
+        DM_SyncPlayerScoreboardKD(i, s_match.kills[i], s_match.deaths[i]);
+    }
+}
 
 static bool IsSafeMapToken(const char *map)
 {
@@ -579,6 +595,7 @@ void DM_MatchReset(int mode, bool announce)
 
     DM_SetTeamScore(INS_TEAM_ONE, 0);
     DM_SetTeamScore(INS_TEAM_TWO, 0);
+    s_scoreboardSyncDirty = true;
 
     if (announce && mode != DM_MODE_OFF)
     {
@@ -605,6 +622,7 @@ void DM_MatchOnPlayerDeath(int attacker, int victim)
     int vTeam = (victim > 0) ? DM_GetPlayerTeam(victim) : INS_TEAM_UNASSIGNED;
 
     DM_MatchStateRecordKill(s_match, attacker, victim, aTeam, vTeam);
+    s_scoreboardSyncDirty = true;
 
     if (s_match.mode == DM_MODE_TDM)
     {
@@ -633,6 +651,7 @@ void DM_MatchTick()
         if (now - s_match.phaseStartTime >= insdm_warmup_time.GetFloat())
         {
             DM_MatchStateInit(s_match, s_match.mode, now, 0.0f);
+            s_scoreboardSyncDirty = true;
             DM_SendChat(0, "[DM] Warmup over — LIVE MATCH STARTED!");
             DM_SendCenterText(0, "LIVE MATCH STARTED!");
         }
@@ -663,9 +682,16 @@ void DM_MatchTick()
         }
     }
 
+    if (s_scoreboardSyncDirty)
+    {
+        s_scoreboardSyncDirty = false;
+        SyncAllPlayerScoreboardKD();
+    }
+
     if (now >= s_nextHudTime)
     {
         s_nextHudTime = now + 1.0f;
+        SyncAllPlayerScoreboardKD();
         RefreshHudScoreboard();
     }
 

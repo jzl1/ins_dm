@@ -10,6 +10,7 @@
 
 struct edict_t;
 class CBaseEntity;
+class SendProp;
 class IVEngineServer;
 class IPlayerInfoManager;
 class IEngineTrace;
@@ -43,7 +44,10 @@ bool   DM_IsRunningModeActive();
 void DM_ResetCachedOffsets();
 void DM_RefreshCachedOffsets();
 
-int  DM_FindSendPropOffset(const char *serverClassName, const char *propName);
+int       DM_FindSendPropOffset(const char *serverClassName, const char *propName);
+SendProp *DM_FindSendProp(const char *serverClassName, const char *propName);
+void      DM_MarkRulesProxyChanged();
+void      DM_SyncPlayerScoreboardKD(int client, int kills, int deaths);
 
 // ---- Player queries & entity helpers ---------------------------------------
 edict_t     *DM_GetPlayerEdict(int client);

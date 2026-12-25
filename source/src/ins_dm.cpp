@@ -60,6 +60,7 @@ CfgVar insdm_auto_slot_delay("auto_slot_delay", "3.0", "Seconds before auto-slot
 CfgVar insdm_instant_weapon_swap("instant_weapon_swap", "1", "Allow immediate weapon swap when choosing from !guns (0=next spawn or while protected)");
 CfgVar insdm_bot_random_loadout("bot_random_loadout", "1", "Bot DM weapon loadout: 0=team default AK/M4, 1=weighted random per spawn, 2=weighted random per bot");
 CfgVar insdm_hud_scoreboard("hud_scoreboard", "1", "Show compact persistent HudMsg scoreboard (1=on, 0=off)");
+CfgVar insdm_scoreboard_kd("scoreboard_kd", "1", "Always show live Kills/Deaths columns on TAB scoreboard (1=on, 0=off)");
 CfgVar insdm_cleanup_weapons("cleanup_weapons", "1", "Remove unowned dropped weapons periodically (1=on, 0=off)");
 CfgVar insdm_cleanup_ragdolls("cleanup_ragdolls", "1", "Remove server ragdolls periodically (1=on, 0=off)");
 CfgVar insdm_cleanup_interval("cleanup_interval", "8.0", "Battlefield cleanup interval in seconds");
@@ -232,12 +233,14 @@ static void SyncModeTransition(bool announce)
         DM_SetObjectivesHidden(true);
         DM_ClearAllSquadObjOrders(true);
         DM_SendClearPlayerStatus(0);
+        DM_MarkRulesProxyChanged();
         if (DM_SpawnsCount() == 0 && s_szCurrentMap[0])
             DM_SpawnsLoadForMap(s_szCurrentMap);
     }
     else
     {
         DM_SetObjectivesHidden(false);
+        DM_MarkRulesProxyChanged();
     }
 
     Msg("[ins_dm] Mode switched to %s (%d)\n",
@@ -308,6 +311,8 @@ static void InsDM_ConCommand()
         {
             v->SetValue(val);
             Msg("[ins_dm] %s = %s\n", v->Name(), v->GetString());
+            if (v == &insdm_scoreboard_kd)
+                DM_MarkRulesProxyChanged();
         }
     }
     else if (_stricmp(sub, "get") == 0)

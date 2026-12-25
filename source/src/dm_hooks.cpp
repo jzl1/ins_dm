@@ -8,6 +8,7 @@
 #include "eiface.h"
 #include "edict.h"
 #include "iserverunknown.h"
+#include "dt_send.h"
 
 #include "dm_offsets.h"
 #include "dm_engine.h"
@@ -16,6 +17,7 @@
 
 extern CfgVar insdm_mode;
 extern CfgVar insdm_respawn_delay;
+extern CfgVar insdm_scoreboard_kd;
 extern CfgVar insdm_debug;
 
 // ---- Per-client spawn protection & respawn state ---------------------------
@@ -24,9 +26,12 @@ static float s_flRespawnAt[INSDM_MAX_PLAYERS + 1];
 static float s_flWaveFallbackAt[INSDM_MAX_PLAYERS + 1];
 static bool  s_bBarriersCleared = false;
 
-// ---- Vtable hook state -----------------------------------------------------
+// ---- Vtable & SendProxy hook state -----------------------------------------
 static void **s_pHookedRulesVtable = NULL;
 static void **s_pHookedPlayerVtable = NULL;
+static SendProp      *s_pRunningStatusProp = NULL;
+static SendVarProxyFn s_OrigRunningStatusProxy = NULL;
+static bool           s_bWasRunningModeActive = false;
 
 #ifdef _LINUX
 typedef bool (*FPlayerCanTakeDamageFn)(void *pThis, void *pPlayer, void *pAttacker);
@@ -179,8 +184,54 @@ static void RestoreVtableSlot(void **vt, int slot, void *hookFn, void *origFn)
     DM_RestoreProtection(&vt[slot], sizeof(void *), oldProt, false);
 }
 
+static void Hook_SendProxy_RunningStatus(const SendProp *pProp,
+                                         const void *pStruct,
+                                         const void *pData,
+                                         DVariant *pOut,
+                                         int iElement,
+                                         int objectID)
+{
+    if (s_OrigRunningStatusProxy)
+        s_OrigRunningStatusProxy(pProp, pStruct, pData, pOut, iElement, objectID);
+    else if (pOut)
+        pOut->m_Int = 0;
+
+    // Set CRunningMode::IsEnding() bit (4) ONLY in outgoing client snapshots so
+    // CClientScoreBoardDialog always renders the Kills & Deaths columns while
+    // leaving server-side CRunningMode::IsEnding() untouched.
+    if (pOut && insdm_mode.GetInt() != DM_MODE_OFF && insdm_scoreboard_kd.GetBool())
+        pOut->m_Int |= INSDM_RMODE_STATUS_ENDING_BIT;
+}
+
+static void InstallRunningStatusProxyIfReady()
+{
+    if (s_pRunningStatusProp)
+        return;
+
+    // Match across all rules proxy subclasses (CBattleRulesProxy, CPushRulesProxy, etc.)
+    SendProp *prop = DM_FindSendProp(NULL, "running_status");
+    if (!prop)
+        return;
+
+    SendVarProxyFn orig = prop->GetProxyFn();
+    if (orig == Hook_SendProxy_RunningStatus)
+    {
+        s_pRunningStatusProp = prop;
+        return;
+    }
+
+    s_OrigRunningStatusProxy = orig;
+    prop->SetProxyFn(Hook_SendProxy_RunningStatus);
+    s_pRunningStatusProp = prop;
+    DM_MarkRulesProxyChanged();
+    Msg("[ins_dm] Hooked DT_RunningMode::running_status SendProxy @ %p (orig=%p)\n",
+        (void *)prop, (void *)orig);
+}
+
 void DM_HooksInstallIfReady()
 {
+    InstallRunningStatusProxyIfReady();
+
     void *rules = DM_GetGameRules();
     if (!rules) return;
     void **vt = *(void ***)rules;
@@ -249,6 +300,15 @@ void DM_HooksUninstallAll()
         RestoreVtableSlot(s_pHookedPlayerVtable, INSDM_VT_PLAYER_NOTE_WEAPON_FIRED, (void *)Hook_NoteWeaponFired, (void *)s_OrigNoteWeaponFired);
         s_pHookedPlayerVtable = NULL;
     }
+    if (s_pRunningStatusProp)
+    {
+        if (s_pRunningStatusProp->GetProxyFn() == Hook_SendProxy_RunningStatus)
+            s_pRunningStatusProp->SetProxyFn(s_OrigRunningStatusProxy);
+        s_pRunningStatusProp = NULL;
+        s_OrigRunningStatusProxy = NULL;
+        DM_MarkRulesProxyChanged();
+    }
+    s_bWasRunningModeActive = false;
     s_OrigCanTakeDamage = NULL;
     s_OrigPlayerRelationship = NULL;
     s_OrigObjCaptureAllowed = NULL;
@@ -259,6 +319,7 @@ void DM_HooksUninstallAll()
 void DM_HooksOnLevelInit()
 {
     s_bBarriersCleared = false;
+    s_bWasRunningModeActive = false;
     DM_ResetSavedObjectives();
     DM_ClearAllSpawnProtection();
     DM_ClearAllRespawns();
@@ -328,6 +389,15 @@ void DM_KeepRoundAlive()
         *(unsigned char *)((char *)rmode + INSDM_RMODE_OBJ_ENABLED_OFFSET) = 0;
         *(int *)((char *)rmode + INSDM_RMODE_TIMER_TYPE_OFFSET) = 0;
         *(float *)((char *)rmode + INSDM_RMODE_ROUND_START_OFFSET) = g_pGlobals->curtime;
+        if (!s_bWasRunningModeActive)
+        {
+            s_bWasRunningModeActive = true;
+            DM_MarkRulesProxyChanged();
+        }
+    }
+    else
+    {
+        s_bWasRunningModeActive = false;
     }
 
     // 4. In FFA, keep per-player FFMsg cooldown pushed ahead so OnTakeDamage_Alive

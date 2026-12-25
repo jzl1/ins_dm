@@ -73,18 +73,31 @@
 //   int           m_iStatusType       (SetStatus @ 0x6bde08 / 0x1010c3c0)
 //   int           m_iStatusID         (SetStatus @ 0x6bde08 / 0x1010c3c0)
 //   CINSObjective *m_pCurrentObjective (SetCurrentObjective @ 0x6be006 / 0x1010f640)
+//   CGamePlayerStats m_Stats          (GetStats @ 0x51ddb4 / sub_1010C6C0, 32 bytes)
+//   CGamePlayerStats m_MaskedStats    (GetUpdateStats @ 0x6beb52 / sub_1010C6C0, 32 bytes)
 //   float         m_flNextFFMessage   (CanSendFFMessage @ 0x6bebde / 0x1010c6e0)
 #ifdef _LINUX
   #define INSDM_PLAYER_STATUS_TYPE_OFFSET          0xB30
   #define INSDM_PLAYER_STATUS_ID_OFFSET            0xB34
   #define INSDM_PLAYER_CURRENT_OBJ_OFFSET          0xB38
+  #define INSDM_PLAYER_STATS_OFFSET                0xBD8
+  #define INSDM_PLAYER_MASKED_STATS_OFFSET         0xBF8
   #define INSDM_PLAYER_NEXT_FF_MSG_OFFSET          0x10E8
 #else
   #define INSDM_PLAYER_STATUS_TYPE_OFFSET          0xB1C
   #define INSDM_PLAYER_STATUS_ID_OFFSET            0xB20
   #define INSDM_PLAYER_CURRENT_OBJ_OFFSET          0xB24
+  #define INSDM_PLAYER_STATS_OFFSET                0xBC4
+  #define INSDM_PLAYER_MASKED_STATS_OFFSET         0xBE4
   #define INSDM_PLAYER_NEXT_FF_MSG_OFFSET          0x10D4
 #endif
+
+// CGamePlayerStats layout (32 bytes / 8 dwords, verified in CPlayerResource::UpdatePlayerData):
+//   +4 = m_iKills, +12 = m_iFriendlyKills, +16 = m_iDeaths, +28 = m_iObjCaptures
+#define INSDM_GAME_STATS_SIZE                      32
+#define INSDM_GAME_STATS_KILLS_OFFSET              4
+#define INSDM_GAME_STATS_FKILLS_OFFSET             12
+#define INSDM_GAME_STATS_DEATHS_OFFSET             16
 
 // ---- CINSSquad member field offsets ----------------------------------------
 // Verified in server_i486.i64 (CINSSquad::ResetObjOrders @ 0x536972)
@@ -135,6 +148,7 @@
 #define INSDM_RMODE_ROUND_START_OFFSET             52
 #define INSDM_RMODE_ROUND_LENGTH_OFFSET            56
 #define INSDM_RMODE_ROUND_EXTENDED_OFFSET          60
+#define INSDM_RMODE_STATUS_ENDING_BIT              4
 
 // ---- CPlayTeam Linux fallback SendProp offsets (dynamic SendTable preferred)
 #define INSDM_LINUX_M_I_TEAM_NUM                   0x270

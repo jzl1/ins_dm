@@ -82,12 +82,15 @@ void DM_ClearAllSquadObjOrders(bool forceBroadcast);
 void DM_ClearAllPlayerCurrentObjectives();
 
 // ---- Player actions (virtual calls) ----------------------------------------
+const char  *DM_GetEntityTargetName(CBaseEntity *pEnt);
 bool         DM_AcceptInput(CBaseEntity *pEnt, const char *szInput);
 bool         DM_PlayerSpawn(CBaseEntity *pPlayer);
 bool         DM_PlayerTeleport(CBaseEntity *pPlayer, const Vector *pos, const QAngle *ang, const Vector *vel);
 void         DM_PlayerRemoveAllWeapons(CBaseEntity *pPlayer);
 CBaseEntity *DM_PlayerCreateWeapon(CBaseEntity *pPlayer, int weaponId, int clips, int ammo);
 bool         DM_PlayerSwitchWeapon(CBaseEntity *pPlayer, CBaseEntity *pWeapon);
+void         DM_WeaponPreChamber(CBaseEntity *pWeapon);
+void         DM_FinishWeaponEquipInstant(CBaseEntity *pPlayer, CBaseEntity *pWeapon);
 bool         DM_RefillActiveWeaponClip(int client, int maxClipFallback);
 int          DM_GetWeaponId(CBaseEntity *pWeapon);
 

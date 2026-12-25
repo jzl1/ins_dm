@@ -12,12 +12,16 @@ void DM_HooksInstallIfReady();
 void DM_HooksTryInstallPlayerVtable(CBaseEntity *pPlayer);
 void DM_HooksUninstallAll();
 void DM_HooksOnLevelInit();
+void DM_HooksOnRoundReset();
 
-// Mode transitions
-void DM_ApplyModeConVars(int mode);
-void DM_DisableMapBarriers();
-void DM_KeepRoundAlive();
-void DM_SetFFMsgSuppressed(bool suppress);
+// Mode transitions & map barriers
+void        DM_ApplyModeConVars(int mode);
+const char *DM_GetMapBarrierAction(const char *mapName,
+                                   const char *classname,
+                                   const char *targetname);
+void        DM_DisableMapBarriers(const char *mapName, bool markDone = true, bool force = false);
+void        DM_KeepRoundAlive();
+void        DM_SetFFMsgSuppressed(bool suppress);
 
 // Spawn protection
 void DM_GrantSpawnProtection(int client, float durationSec);

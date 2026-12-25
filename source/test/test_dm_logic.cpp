@@ -12,6 +12,7 @@
 #include "dm_spawns.h"
 #include "dm_loadout.h"
 #include "dm_match.h"
+#include "dm_hooks.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -169,6 +170,69 @@ static void TestTDMAndFFAMatchLogic()
     CHECK(twin == 2 && ffa.winnerId == 2, "FFA timelimit tie-breaker picks fewer deaths");
 }
 
+static void TestMapBarrierActions()
+{
+    // Global barriers on any map
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_hillah", "ins_spawnprotection", ""), "Kill") == 0,
+          "global ins_spawnprotection -> Kill");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karam", "ins_minefield", ""), "Kill") == 0,
+          "global ins_minefield -> Kill");
+
+    // ins_karkar progression + profile blockades
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karkar", "func_door", "capdoor"), "KillHierarchy") == 0,
+          "karkar capdoor -> KillHierarchy");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karkar", "func_wall_toggle", "tunnelclosedstrike1"), "Kill") == 0,
+          "karkar tunnelclosedstrike1 -> Kill");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karkar", "prop_dynamic", "tunnel2blockadeprop"), "Kill") == 0,
+          "karkar tunnel2blockadeprop -> Kill");
+    // Cross-map safety: karkar's normal door6 must NOT be touched!
+    CHECK(DM_GetMapBarrierAction("ins_karkar", "func_door_rotating", "door6") == NULL,
+          "karkar normal door6 untouched");
+
+    // ins_baghdad progression doors
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_baghdad", "func_door", "spawnunlock"), "KillHierarchy") == 0,
+          "baghdad spawnunlock -> KillHierarchy");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_baghdad", "func_door", "spawnunlock2"), "KillHierarchy") == 0,
+          "baghdad spawnunlock2 -> KillHierarchy");
+
+    // ins_karam progression barriers, raised bridge, and 4 team-locked doors
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karam", "func_door", "rocksdoor"), "KillHierarchy") == 0,
+          "karam rocksdoor -> KillHierarchy");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karam", "func_wall_toggle", "fencetoggle"), "Kill") == 0,
+          "karam fencetoggle -> Kill");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karam", "func_door", "spawnbridge"), "Close") == 0,
+          "karam spawnbridge -> Close (raise bridge)");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karam", "ins_trigger", ""), "Kill") == 0,
+          "karam ins_trigger -> Kill");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karam", "func_door_rotating", "v2d1"), "KillHierarchy") == 0,
+          "karam v2d1 -> KillHierarchy");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karam", "func_door_rotating", "door6"), "KillHierarchy") == 0,
+          "karam door6 -> KillHierarchy");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karam", "func_door_rotating", "d1v2"), "KillHierarchy") == 0,
+          "karam d1v2 -> KillHierarchy");
+    CHECK(strcmp(DM_GetMapBarrierAction("ins_karam", "func_door_rotating", "door16"), "KillHierarchy") == 0,
+          "karam door16 -> KillHierarchy");
+    CHECK(DM_GetMapBarrierAction("ins_karam", "func_door_rotating", "door1") == NULL,
+          "karam normal door1 untouched");
+
+    // Edge cases: NULL/empty inputs, case-insensitivity, cross-map isolation
+    CHECK(DM_GetMapBarrierAction(NULL, NULL, NULL) == NULL, "all-NULL inputs return NULL");
+    CHECK(DM_GetMapBarrierAction("ins_karkar", "", "capdoor") == NULL, "empty classname returns NULL");
+    CHECK(DM_GetMapBarrierAction(NULL, "ins_spawnprotection", NULL) != NULL &&
+          strcmp(DM_GetMapBarrierAction(NULL, "ins_spawnprotection", NULL), "Kill") == 0,
+          "global barrier works even with NULL mapName/targetname");
+    CHECK(DM_GetMapBarrierAction("", "func_door", "capdoor") == NULL, "empty mapName does not match map-specific barrier");
+    CHECK(DM_GetMapBarrierAction("ins_karkar", "func_door", NULL) == NULL, "NULL targetname does not crash or match capdoor");
+    CHECK(strcmp(DM_GetMapBarrierAction("INS_KARKAR", "func_door", "CapDoor"), "KillHierarchy") == 0,
+          "case-insensitive mapName and targetname match");
+    CHECK(strcmp(DM_GetMapBarrierAction("INS_KARAM", "func_door", "SpawnBridge"), "Close") == 0,
+          "case-insensitive ins_karam SpawnBridge match");
+    CHECK(DM_GetMapBarrierAction("ins_baghdad", "func_door", "capdoor") == NULL,
+          "cross-map isolation: capdoor ignored on ins_baghdad");
+    CHECK(DM_GetMapBarrierAction("ins_karkar", "ins_trigger", "") == NULL,
+          "cross-map isolation: ins_trigger ignored on ins_karkar");
+}
+
 int main()
 {
     printf("Running ins_dm native unit tests...\n");
@@ -177,6 +241,7 @@ int main()
     TestSpawnScoring();
     TestWeaponCatalog();
     TestTDMAndFFAMatchLogic();
+    TestMapBarrierActions();
     printf("Result: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

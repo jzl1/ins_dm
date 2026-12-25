@@ -4,6 +4,82 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "dm_hooks.h"
+
+// ---- Pure testable map-barrier rule table ----------------------------------
+static bool BarrierStrEqI(const char *a, const char *b)
+{
+    if (!a || !b) return false;
+    while (*a && *b)
+    {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return *a == 0 && *b == 0;
+}
+
+const char *DM_GetMapBarrierAction(const char *mapName,
+                                   const char *classname,
+                                   const char *targetname)
+{
+    if (!classname || !classname[0])
+        return NULL;
+
+    // Global map barriers across all Insurgency maps
+    if (strcmp(classname, "ins_spawnprotection") == 0 ||
+        strcmp(classname, "ins_minefield") == 0)
+        return "Kill";
+
+    if (!mapName || !mapName[0])
+        return NULL;
+
+    const char *tn = targetname ? targetname : "";
+
+    if (BarrierStrEqI(mapName, "ins_karkar"))
+    {
+        // Objective A entrance tunnel barrier (+ 6 parented sandbag props)
+        if (strcmp(classname, "func_door") == 0 && BarrierStrEqI(tn, "capdoor"))
+            return "KillHierarchy";
+        // Profile-gated tunnel blockades (Strike wall + tunnel 2 conveyor prop)
+        if (strcmp(classname, "func_wall_toggle") == 0 && BarrierStrEqI(tn, "tunnelclosedstrike1"))
+            return "Kill";
+        if (strcmp(classname, "prop_dynamic") == 0 && BarrierStrEqI(tn, "tunnel2blockadeprop"))
+            return "Kill";
+    }
+    else if (BarrierStrEqI(mapName, "ins_baghdad"))
+    {
+        // Objective-gated progression doors (spawnunlock2 starts closed)
+        if (strcmp(classname, "func_door") == 0 &&
+            (BarrierStrEqI(tn, "spawnunlock") || BarrierStrEqI(tn, "spawnunlock2")))
+            return "KillHierarchy";
+    }
+    else if (BarrierStrEqI(mapName, "ins_karam"))
+    {
+        // Objective-gated rock blockade (+ parented rock04_bstk.mdl)
+        if (strcmp(classname, "func_door") == 0 && BarrierStrEqI(tn, "rocksdoor"))
+            return "KillHierarchy";
+        // Objective-gated fence doorway blocker
+        if (strcmp(classname, "func_wall_toggle") == 0 && BarrierStrEqI(tn, "fencetoggle"))
+            return "Kill";
+        // Objective-gated bridge: starts sunk (spawnpos=1), Close raises it flush to Z=-1
+        if (strcmp(classname, "func_door") == 0 && BarrierStrEqI(tn, "spawnbridge"))
+            return "Close";
+        // Team-locked spawn room triggers & doors (+ parented door_handle.mdl)
+        if (strcmp(classname, "ins_trigger") == 0)
+            return "Kill";
+        if (strcmp(classname, "func_door_rotating") == 0 &&
+            (BarrierStrEqI(tn, "v2d1") || BarrierStrEqI(tn, "door6") ||
+             BarrierStrEqI(tn, "d1v2") || BarrierStrEqI(tn, "door16")))
+            return "KillHierarchy";
+    }
+
+    return NULL;
+}
+
+#ifndef TESTING_NATIVE
 #include "tier0/dbg.h"
 #include "eiface.h"
 #include "edict.h"
@@ -12,7 +88,6 @@
 
 #include "dm_offsets.h"
 #include "dm_engine.h"
-#include "dm_hooks.h"
 #include "cfgvar.h"
 
 extern CfgVar insdm_mode;
@@ -25,6 +100,53 @@ static float s_flSpawnProtUntil[INSDM_MAX_PLAYERS + 1];
 static float s_flRespawnAt[INSDM_MAX_PLAYERS + 1];
 static float s_flWaveFallbackAt[INSDM_MAX_PLAYERS + 1];
 static bool  s_bBarriersCleared = false;
+static int   s_nLastBarrierModeIdx = -1;
+static float s_flNextBarrierWatchdog = 0.0f;
+
+struct ClosedBarrierEntry
+{
+    CBaseEntity *ent;
+    int          serial;
+};
+static const int          kMaxClosedBarriers = 8;
+static ClosedBarrierEntry s_closedBarriers[kMaxClosedBarriers];
+static int                s_nClosedBarrierCount = 0;
+
+static void ClearClosedBarrierCache()
+{
+    memset(s_closedBarriers, 0, sizeof(s_closedBarriers));
+    s_nClosedBarrierCount = 0;
+}
+
+static bool IsClosedBarrierHandled(CBaseEntity *ent, int serial)
+{
+    for (int i = 0; i < s_nClosedBarrierCount; i++)
+    {
+        if (s_closedBarriers[i].ent == ent && s_closedBarriers[i].serial == serial)
+            return true;
+    }
+    return false;
+}
+
+static void RecordClosedBarrierHandled(CBaseEntity *ent, int serial)
+{
+    if (IsClosedBarrierHandled(ent, serial))
+        return;
+    if (s_nClosedBarrierCount < kMaxClosedBarriers)
+    {
+        s_closedBarriers[s_nClosedBarrierCount].ent = ent;
+        s_closedBarriers[s_nClosedBarrierCount].serial = serial;
+        s_nClosedBarrierCount++;
+    }
+    else
+    {
+        // Overwrite oldest entry if ever exceeded
+        memmove(&s_closedBarriers[0], &s_closedBarriers[1],
+                (kMaxClosedBarriers - 1) * sizeof(ClosedBarrierEntry));
+        s_closedBarriers[kMaxClosedBarriers - 1].ent = ent;
+        s_closedBarriers[kMaxClosedBarriers - 1].serial = serial;
+    }
+}
 
 // ---- Vtable & SendProxy hook state -----------------------------------------
 static void **s_pHookedRulesVtable = NULL;
@@ -316,13 +438,21 @@ void DM_HooksUninstallAll()
     DM_RestoreAllSavedConVars();
 }
 
-void DM_HooksOnLevelInit()
+void DM_HooksOnRoundReset()
 {
     s_bBarriersCleared = false;
+    s_nLastBarrierModeIdx = -1;
+    s_flNextBarrierWatchdog = 0.0f;
     s_bWasRunningModeActive = false;
     DM_ResetSavedObjectives();
     DM_ClearAllSpawnProtection();
     DM_ClearAllRespawns();
+}
+
+void DM_HooksOnLevelInit()
+{
+    ClearClosedBarrierCache();
+    DM_HooksOnRoundReset();
 }
 
 // ---- Mode ConVars & map barriers -------------------------------------------
@@ -345,12 +475,45 @@ void DM_ApplyModeConVars(int mode)
     DM_SetFFMsgSuppressed(mode == DM_MODE_FFA);
 }
 
-void DM_DisableMapBarriers()
+void DM_DisableMapBarriers(const char *mapName, bool markDone, bool force)
 {
-    if (s_bBarriersCleared || !g_pEngine) return;
+    if (!g_pEngine) return;
 
-    int killed = 0;
-    int maxEnts = g_pEngine->GetEntityCount();
+    // Detect CINSRules mode transitions (Idle=0 -> Squad=1 -> Running=2).
+    // CSquadMode::Init() calls CINSRules::CleanUpEntities() which re-parses the
+    // BSP and respawns map barriers WITHOUT firing a round_reset event.
+    int modeIdx = -1;
+    void *rules = DM_GetGameRules();
+    if (rules)
+        modeIdx = *(int *)((char *)rules + INSDM_RULES_MODE_INDEX_OFFSET);
+    if (force)
+    {
+        ClearClosedBarrierCache();
+    }
+    if (force || modeIdx != s_nLastBarrierModeIdx)
+    {
+        s_nLastBarrierModeIdx = modeIdx;
+        s_bBarriersCleared = false;
+    }
+
+    float now = g_pGlobals ? g_pGlobals->curtime : 0.0f;
+    if (s_bBarriersCleared)
+    {
+        if (!g_pGlobals || now < s_flNextBarrierWatchdog)
+            return;
+    }
+
+    const char *effectiveMap = (mapName && mapName[0])
+        ? mapName
+        : (g_pGlobals ? g_pGlobals->mapname.ToCStr() : "");
+
+    // Scan up to maxEntities (not GetEntityCount(), which is used-slot count and
+    // can stop short of high-index entities like capdoor when earlier slots are free).
+    int maxEnts = (g_pGlobals && g_pGlobals->maxEntities > 0)
+        ? g_pGlobals->maxEntities
+        : g_pEngine->GetEntityCount();
+
+    int handled = 0;
     for (int i = 1; i < maxEnts; i++)
     {
         edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
@@ -358,20 +521,42 @@ void DM_DisableMapBarriers()
         const char *cn = ed->GetClassName();
         if (!cn) continue;
 
-        // Kill spawn-protection pushback walls & cache sabotage triggers so DM
-        // players can spawn and move anywhere across the entire map.
-        if (strcmp(cn, "ins_spawnprotection") == 0 ||
-            strcmp(cn, "ins_minefield") == 0)
+        IServerUnknown *unk = ed->GetUnknown();
+        CBaseEntity *ent = unk ? unk->GetBaseEntity() : NULL;
+        if (!ent) continue;
+
+        const char *tn = DM_GetEntityTargetName(ent);
+        const char *action = DM_GetMapBarrierAction(effectiveMap, cn, tn);
+        if (!action) continue;
+
+        // Non-destructive actions (e.g. ins_karam's spawnbridge "Close") keep the
+        // entity alive, so skip any (entity, serial) instance already raised. If
+        // CleanUpEntities() destroys and respawns it, its edict serial changes and
+        // we raise & lock the fresh instance automatically without spamming on
+        // mode transitions or watchdog sweeps.
+        bool isCloseAction = (strcmp(action, "Close") == 0);
+        if (isCloseAction && IsClosedBarrierHandled(ent, ed->m_NetworkSerialNumber))
+            continue;
+
+        if (DM_AcceptInput(ent, action))
         {
-            IServerUnknown *unk = ed->GetUnknown();
-            CBaseEntity *ent = unk ? unk->GetBaseEntity() : NULL;
-            if (ent && DM_AcceptInput(ent, "Kill"))
-                killed++;
+            handled++;
+            if (isCloseAction)
+            {
+                DM_AcceptInput(ent, "Lock");
+                RecordClosedBarrierHandled(ent, ed->m_NetworkSerialNumber);
+            }
+            if (insdm_debug.GetBool())
+                Msg("[ins_dm] Barrier %s(%s) on %s -> %s\n", cn, tn, effectiveMap, action);
         }
     }
-    if (killed > 0)
-        Msg("[ins_dm] Removed %d map spawnprotection/minefield barriers\n", killed);
-    s_bBarriersCleared = true;
+    if (handled > 0)
+        Msg("[ins_dm] Cleared/opened %d map barriers/locked doors on %s (modeIdx=%d)\n",
+            handled, effectiveMap, modeIdx);
+    if (markDone)
+        s_bBarriersCleared = true;
+    if (g_pGlobals)
+        s_flNextBarrierWatchdog = now + 2.0f;
 }
 
 void DM_KeepRoundAlive()
@@ -386,10 +571,13 @@ void DM_KeepRoundAlive()
     void *rmode = DM_GetRunningMode();
     if (rmode && g_pGlobals)
     {
-        *(unsigned char *)((char *)rmode + INSDM_RMODE_OBJ_ENABLED_OFFSET) = 0;
-        *(int *)((char *)rmode + INSDM_RMODE_TIMER_TYPE_OFFSET) = 0;
+        unsigned char *pObjEn = (unsigned char *)((char *)rmode + INSDM_RMODE_OBJ_ENABLED_OFFSET);
+        int *pTimerType = (int *)((char *)rmode + INSDM_RMODE_TIMER_TYPE_OFFSET);
+        bool changed = (*pObjEn != 0 || *pTimerType != 0);
+        *pObjEn = 0;
+        *pTimerType = 0;
         *(float *)((char *)rmode + INSDM_RMODE_ROUND_START_OFFSET) = g_pGlobals->curtime;
-        if (!s_bWasRunningModeActive)
+        if (!s_bWasRunningModeActive || changed)
         {
             s_bWasRunningModeActive = true;
             DM_MarkRulesProxyChanged();
@@ -532,3 +720,4 @@ void DM_TickRespawns(bool allowRespawns)
         }
     }
 }
+#endif // !TESTING_NATIVE

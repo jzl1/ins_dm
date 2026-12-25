@@ -23,6 +23,7 @@ extern CfgVar insdm_refill_on_kill;
 extern CfgVar insdm_auto_slot;
 extern CfgVar insdm_auto_slot_delay;
 extern CfgVar insdm_instant_weapon_swap;
+extern CfgVar insdm_fast_equip;
 extern CfgVar insdm_bot_random_loadout;
 extern CfgVar insdm_debug;
 #endif
@@ -259,15 +260,20 @@ void DM_LoadoutApplyToPlayer(int client)
 
     DM_PlayerRemoveAllWeapons(pPlayer);
 
+    bool fastEquip = insdm_fast_equip.GetBool();
     CBaseEntity *priEnt = NULL;
     if (pri)
     {
         int ammo = (pri->id == 16) ? 2 : 0; // RPG-7 uses ammo count
         priEnt = DM_PlayerCreateWeapon(pPlayer, pri->id, pri->spareClips, ammo);
+        if (priEnt && fastEquip)
+            DM_WeaponPreChamber(priEnt);
     }
     if (sec)
     {
-        DM_PlayerCreateWeapon(pPlayer, sec->id, sec->spareClips, 0);
+        CBaseEntity *secEnt = DM_PlayerCreateWeapon(pPlayer, sec->id, sec->spareClips, 0);
+        if (secEnt && fastEquip)
+            DM_WeaponPreChamber(secEnt);
     }
     if (insdm_allow_explosives.GetBool())
     {
@@ -277,7 +283,11 @@ void DM_LoadoutApplyToPlayer(int client)
     }
 
     if (priEnt)
+    {
         DM_PlayerSwitchWeapon(pPlayer, priEnt);
+        if (fastEquip)
+            DM_FinishWeaponEquipInstant(pPlayer, priEnt);
+    }
 
     if (insdm_debug.GetBool())
         Msg("[ins_dm] Equipped client %d: primary=%s secondary=%s\n",

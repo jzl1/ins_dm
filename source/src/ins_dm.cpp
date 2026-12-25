@@ -58,6 +58,7 @@ CfgVar insdm_refill_on_kill("refill_on_kill", "1", "Refill active weapon magazin
 CfgVar insdm_auto_slot("auto_slot", "1", "Auto-assign unassigned human joiners into a team & squad slot (1=on, 0=off)");
 CfgVar insdm_auto_slot_delay("auto_slot_delay", "3.0", "Seconds before auto-slotting an unassigned joiner");
 CfgVar insdm_instant_weapon_swap("instant_weapon_swap", "1", "Allow immediate weapon swap when choosing from !guns (0=next spawn or while protected)");
+CfgVar insdm_fast_equip("fast_equip", "1", "Skip weapon equip/cocking animation on spawn and !guns swap (1=on, 0=off)");
 CfgVar insdm_bot_random_loadout("bot_random_loadout", "1", "Bot DM weapon loadout: 0=team default AK/M4, 1=weighted random per spawn, 2=weighted random per bot");
 CfgVar insdm_hud_scoreboard("hud_scoreboard", "1", "Show compact persistent HudMsg scoreboard (1=on, 0=off)");
 CfgVar insdm_scoreboard_kd("scoreboard_kd", "1", "Always show live Kills/Deaths columns on TAB scoreboard (1=on, 0=off)");
@@ -70,6 +71,7 @@ static char s_szCurrentMap[64] = {0};
 static int  s_nAppliedMode = -1;
 static bool s_bPluginLoaded = false;
 static bool s_bLevelActive = false;
+static bool s_bServerFramesReady = false;
 static bool s_bSpawnLoadPending = false;
 static float s_flLevelStartTime = 0.0f;
 
@@ -229,13 +231,21 @@ static void SyncModeTransition(bool announce)
     if (mode != DM_MODE_OFF)
     {
         DM_HooksInstallIfReady();
-        DM_DisableMapBarriers();
+        // Never queue UTIL_Remove / Kill inputs before CServerGameDLL::ServerActivate()
+        // finishes: CServerGameDLL::ServerActivate() calls gEntList.ResetDeleteList()
+        // which drops queued deletions while leaving EFL_KILLME set and m_iName cleared.
+        if (s_bServerFramesReady)
+            DM_DisableMapBarriers(s_szCurrentMap,
+                                  g_pGlobals && (g_pGlobals->curtime - s_flLevelStartTime >= 0.5f),
+                                  true);
         DM_SetObjectivesHidden(true);
         DM_ClearAllSquadObjOrders(true);
         DM_SendClearPlayerStatus(0);
         DM_MarkRulesProxyChanged();
         if (DM_SpawnsCount() == 0 && s_szCurrentMap[0])
             DM_SpawnsLoadForMap(s_szCurrentMap);
+        if (DM_SpawnsCount() > 0)
+            s_bSpawnLoadPending = false;
     }
     else
     {
@@ -701,6 +711,7 @@ public:
         }
         memset(s_bPendingSpawnSetup, 0, sizeof(s_bPendingSpawnSetup));
         s_nAppliedMode = -1;
+        s_bServerFramesReady = false;
         s_bSpawnLoadPending = true;
         s_flLevelStartTime = g_pGlobals ? g_pGlobals->curtime : 0.0f;
 
@@ -727,13 +738,16 @@ public:
         DM_HooksInstallIfReady();
         InstallChatCommandHooks();
         s_bLevelActive = true;
+        s_bServerFramesReady = false;
+        s_flLevelStartTime = g_pGlobals ? g_pGlobals->curtime : 0.0f;
         if (insdm_mode.GetInt() != DM_MODE_OFF)
         {
             SyncModeTransition(false);
             if (DM_SpawnsCount() == 0 && s_szCurrentMap[0])
                 DM_SpawnsLoadForMap(s_szCurrentMap);
             s_bSpawnLoadPending = false;
-            DM_DisableMapBarriers();
+            // Defer barrier Kill/KillHierarchy inputs until GameFrame() so we never
+            // enqueue deletions prior to CServerGameDLL::ServerActivate()->ResetDeleteList().
             DM_SetObjectivesHidden(true);
         }
     }
@@ -741,6 +755,7 @@ public:
     virtual void GameFrame(bool simulating)
     {
         if (!simulating || !g_pGlobals) return;
+        s_bServerFramesReady = true;
 
         int mode = insdm_mode.GetInt();
         if (mode != s_nAppliedMode)
@@ -758,9 +773,13 @@ public:
             s_bSpawnLoadPending = false;
         }
 
-        // Wait 0.5s after level init before killing map barriers so all entities exist
+        // Guard against curtime resetting to 0 after LevelInit/ServerActivate on map change
+        if (g_pGlobals->curtime < s_flLevelStartTime)
+            s_flLevelStartTime = g_pGlobals->curtime;
+
+        // Wait 0.5s after level init before finalizing barrier pass so all entities/triggers exist
         if (g_pGlobals->curtime - s_flLevelStartTime >= 0.5f)
-            DM_DisableMapBarriers();
+            DM_DisableMapBarriers(s_szCurrentMap, true);
 
         // Keep reinforcements non-zero & disable native round timer expiry
         DM_KeepRoundAlive();
@@ -794,6 +813,7 @@ public:
     virtual void LevelShutdown(void)
     {
         s_bLevelActive = false;
+        s_bServerFramesReady = false;
         memset(s_bPendingSpawnSetup, 0, sizeof(s_bPendingSpawnSetup));
         DM_ClearAllSpawnProtection();
         DM_ClearAllRespawns();
@@ -934,7 +954,7 @@ public:
         else if (strcmp(name, "round_reset") == 0)
         {
             // Re-clear any recreated map barriers after a round reset
-            DM_HooksOnLevelInit();
+            DM_HooksOnRoundReset();
             DM_ApplyModeConVars(insdm_mode.GetInt());
         }
     }

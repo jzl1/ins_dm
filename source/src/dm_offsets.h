@@ -68,6 +68,15 @@
   #define INSDM_WIN_PLAYER_WEAPON_SUBOBJ_OFFSET    2644
 #endif
 
+// ---- CBaseEntity member field offsets --------------------------------------
+// Verified in server_i486.i64 (CBaseEntity::m_DataDesc @ 0x8751E4) &
+// server.i64 (sub_100317E0 @ 0x10031FF3): string_t m_iName (const char *)
+#ifdef _LINUX
+  #define INSDM_ENTITY_NAME_OFFSET                 0xAC
+#else
+  #define INSDM_ENTITY_NAME_OFFSET                 0x98
+#endif
+
 // ---- CINSPlayer member field offsets ---------------------------------------
 // Verified in server_i486.i64 & server.i64 (consistent +20B Linux vs Windows delta):
 //   int           m_iStatusType       (SetStatus @ 0x6bde08 / 0x1010c3c0)
@@ -116,6 +125,8 @@
   #define INSDM_VT_WEAPON_GIVE_AMMO                189
   #define INSDM_VT_WEAPON_SET_AMMO                 190
   #define INSDM_VT_WEAPON_REMOVE_CLIPS             191
+  #define INSDM_VT_WEAPON_IDLE                     201
+  #define INSDM_VT_WEAPON_ON_DEPLOY_READY          241
 #else
   #define INSDM_VT_WEAPON_GET_WEAPON_ID            179
   #define INSDM_VT_WEAPON_GIVE_CLIP                186
@@ -123,19 +134,21 @@
   #define INSDM_VT_WEAPON_GIVE_AMMO                188
   #define INSDM_VT_WEAPON_SET_AMMO                 189
   #define INSDM_VT_WEAPON_REMOVE_CLIPS             190
+  #define INSDM_VT_WEAPON_IDLE                     200
+  #define INSDM_VT_WEAPON_ON_DEPLOY_READY          240
 #endif
 
 // ---- CINSRules / CRunningMode field offsets --------------------------------
-// Verified in server_i486.i64 (IsUsingObjectives @ 0x51e9bc, CRunningMode::Think @ 0x521e54)
-// and server.i64 (sub_10009890):
+// Verified in server_i486.i64 (CINSRules::GetMode @ 0x409a40, CurrentMode @ 0x409a90,
+// InitRules @ 0x519e98, CRunningMode::Think @ 0x521e54) and server.i64
+// (CurrentMode @ 0x1000acb0, InitRules @ 0x10007ba0, CRunningMode::Think @ 0x1000d410):
+//   +0x10  bool       m_bUsingObjectives
+//   +0xD8  int        m_iCurrentMode  (0=Idle, 1=Squad, 2=Running)
+//   +0xDC  int        m_iLastMode
+//   +0xE0  CINSMode*  m_pModes[3]
 #define INSDM_RULES_USING_OBJECTIVES_OFFSET        0x10
-#ifdef _LINUX
-  #define INSDM_RULES_MODE_INDEX_OFFSET            0xD4
-  #define INSDM_RULES_MODE_TABLE_OFFSET            0xD8
-#else
-  #define INSDM_RULES_MODE_INDEX_OFFSET            0xD8
-  #define INSDM_RULES_MODE_TABLE_OFFSET            0xDC
-#endif
+#define INSDM_RULES_MODE_INDEX_OFFSET              0xD8
+#define INSDM_RULES_MODE_TABLE_OFFSET              0xE0
 
 // CRunningMode fields (verified in CRunningMode::Think & UpdateConsoleValues):
 //   +4   bool  m_bObjectivesEnabled

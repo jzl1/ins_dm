@@ -222,10 +222,16 @@ static int s_off_Player_Health = -1;
 static int s_off_Player_LifeState = -1;
 static int s_off_Player_TeamNum = -1;
 static int s_off_Player_ActiveWeapon = -1;
+static int s_off_Player_NextAttack = -1;
 static int s_off_Player_Squad = -1;
 static int s_off_Player_Slot = -1;
 
 static int s_off_Weapon_Clip = -1;
+static int s_off_Weapon_TimeIdle = -1;
+static int s_off_Weapon_NextPrimaryAttack = -1;
+static int s_off_Weapon_NextSecondaryAttack = -1;
+static int s_off_Weapon_NextTertiaryAttack = -1;
+static int s_off_Weapon_HolsterTime = -1;
 
 static int s_off_Obj_Hidden = -1;
 static int s_off_Obj_OrdersAllowed = -1;
@@ -444,9 +450,15 @@ void DM_ResetCachedOffsets()
     s_off_Player_LifeState = -1;
     s_off_Player_TeamNum = -1;
     s_off_Player_ActiveWeapon = -1;
+    s_off_Player_NextAttack = -1;
     s_off_Player_Squad = -1;
     s_off_Player_Slot = -1;
     s_off_Weapon_Clip = -1;
+    s_off_Weapon_TimeIdle = -1;
+    s_off_Weapon_NextPrimaryAttack = -1;
+    s_off_Weapon_NextSecondaryAttack = -1;
+    s_off_Weapon_NextTertiaryAttack = -1;
+    s_off_Weapon_HolsterTime = -1;
     s_off_Obj_Hidden = -1;
     s_off_Obj_OrdersAllowed = -1;
     s_off_Obj_CaptureBlocked = -1;
@@ -475,6 +487,7 @@ void DM_RefreshCachedOffsets()
         s_off_Player_LifeState = DM_FindSendPropOffset("CINSPlayer", "m_lifeState");
         s_off_Player_TeamNum = DM_FindSendPropOffset("CINSPlayer", "m_iTeamNum");
         s_off_Player_ActiveWeapon = DM_FindSendPropOffset("CINSPlayer", "m_hActiveWeapon");
+        s_off_Player_NextAttack = DM_FindSendPropOffset("CINSPlayer", "m_flNextAttack");
         s_off_Player_Squad = DM_FindSendPropOffset("CINSPlayer", "m_iSquad");
         s_off_Player_Slot = DM_FindSendPropOffset("CINSPlayer", "m_iSlot");
     }
@@ -993,6 +1006,13 @@ void DM_LoadTeamNamesFromImc(const char *mapName)
 }
 
 // ---- Player & entity virtual calls -----------------------------------------
+const char *DM_GetEntityTargetName(CBaseEntity *pEnt)
+{
+    if (!pEnt) return "";
+    const char *name = *(const char *const *)((const char *)pEnt + INSDM_ENTITY_NAME_OFFSET);
+    return name ? name : "";
+}
+
 bool DM_AcceptInput(CBaseEntity *pEnt, const char *szInput)
 {
     if (!pEnt || !szInput) return false;
@@ -1203,6 +1223,114 @@ bool DM_PlayerSwitchWeapon(CBaseEntity *pPlayer, CBaseEntity *pWeapon)
     typedef bool (__thiscall *SwitchFn)(void *, CBaseEntity *, int);
     SwitchFn fn = (SwitchFn)vt[INSDM_VT_PLAYER_WEAPON_SWITCH];
     return fn ? fn(pPlayer, pWeapon, 0) : false;
+#endif
+}
+
+void DM_WeaponPreChamber(CBaseEntity *pWeapon)
+{
+    if (!pWeapon) return;
+    void **vt = *(void ***)pWeapon;
+    if (!vt) return;
+    // CWeaponINSBase::OnDeployReady() runs CWeaponBallisticBase::Cock() on
+    // ballistic weapons (sets m_bChamberedRound=1, m_bHammerDown=0, StripRound)
+    // and CWeaponLoadableBase::Load() on RPG-7 (m_bLoaded=1, StripAmmo),
+    // while safely no-oping on grenades/melee.
+#ifdef _LINUX
+    typedef void (*ReadyFn)(void *);
+    ReadyFn fn = (ReadyFn)vt[INSDM_VT_WEAPON_ON_DEPLOY_READY];
+    if (fn) fn(pWeapon);
+#else
+    typedef void (__thiscall *ReadyFn)(void *);
+    ReadyFn fn = (ReadyFn)vt[INSDM_VT_WEAPON_ON_DEPLOY_READY];
+    if (fn) fn(pWeapon);
+#endif
+}
+
+static void ResolveWeaponTimerOffsetsFromEdict(edict_t *wpnEd)
+{
+    if (!wpnEd || s_off_Weapon_TimeIdle >= 0) return;
+    IServerNetworkable *net = wpnEd->GetNetworkable();
+    if (!net) return;
+    ServerClass *sc = net->GetServerClass();
+    if (!sc || !sc->m_pTable) return;
+
+    s_off_Weapon_TimeIdle = FindPropInSendTable(sc->m_pTable, "m_flTimeWeaponIdle", 0);
+    s_off_Weapon_NextPrimaryAttack = FindPropInSendTable(sc->m_pTable, "m_flNextPrimaryAttack", 0);
+    s_off_Weapon_NextSecondaryAttack = FindPropInSendTable(sc->m_pTable, "m_flNextSecondaryAttack", 0);
+    s_off_Weapon_NextTertiaryAttack = FindPropInSendTable(sc->m_pTable, "m_flNextTertiaryAttack", 0);
+    s_off_Weapon_HolsterTime = FindPropInSendTable(sc->m_pTable, "m_flHolsterTime", 0);
+}
+
+void DM_FinishWeaponEquipInstant(CBaseEntity *pPlayer, CBaseEntity *pWeapon)
+{
+    if (!pPlayer || !pWeapon || !g_pGlobals) return;
+    float now = g_pGlobals->curtime;
+
+    // 1. Clear CBasePlayer::m_flNextAttack so firing/ADS unlocks immediately
+    //    (DefaultDeploy sets m_flNextAttack = curtime + SequenceDuration()).
+    int playerIdx = DM_EntIndexOfBaseEntity(pPlayer);
+    edict_t *playerEd = (playerIdx > 0 && g_pEngine) ? g_pEngine->PEntityOfEntIndex(playerIdx) : NULL;
+    if (s_off_Player_NextAttack < 0 && playerEd)
+    {
+        IServerNetworkable *net = playerEd->GetNetworkable();
+        ServerClass *sc = net ? net->GetServerClass() : NULL;
+        if (sc && sc->m_pTable)
+            s_off_Player_NextAttack = FindPropInSendTable(sc->m_pTable, "m_flNextAttack", 0);
+    }
+    if (s_off_Player_NextAttack >= 0)
+    {
+        *(float *)((char *)pPlayer + s_off_Player_NextAttack) = now;
+        if (playerEd) DM_MarkEdictChanged(playerEd);
+    }
+
+    // 2. Ensure weapon attack/idle timers are at curtime so WeaponIdle() runs
+    //    unconditionally and shooting is unblocked on frame 1.
+    int wpnIdx = DM_EntIndexOfBaseEntity(pWeapon);
+    edict_t *wpnEd = (wpnIdx > 0 && g_pEngine) ? g_pEngine->PEntityOfEntIndex(wpnIdx) : NULL;
+    if (wpnEd)
+        ResolveWeaponTimerOffsetsFromEdict(wpnEd);
+
+    bool wpnDirty = false;
+    if (s_off_Weapon_HolsterTime >= 0)
+    {
+        *(float *)((char *)pWeapon + s_off_Weapon_HolsterTime) = 0.0f;
+        wpnDirty = true;
+    }
+    if (s_off_Weapon_NextPrimaryAttack >= 0)
+    {
+        *(float *)((char *)pWeapon + s_off_Weapon_NextPrimaryAttack) = now;
+        wpnDirty = true;
+    }
+    if (s_off_Weapon_NextSecondaryAttack >= 0)
+    {
+        *(float *)((char *)pWeapon + s_off_Weapon_NextSecondaryAttack) = now;
+        wpnDirty = true;
+    }
+    if (s_off_Weapon_NextTertiaryAttack >= 0)
+    {
+        *(float *)((char *)pWeapon + s_off_Weapon_NextTertiaryAttack) = now;
+        wpnDirty = true;
+    }
+    if (s_off_Weapon_TimeIdle >= 0)
+    {
+        *(float *)((char *)pWeapon + s_off_Weapon_TimeIdle) = now;
+        wpnDirty = true;
+    }
+    if (wpnDirty && wpnEd)
+        DM_MarkEdictChanged(wpnEd);
+
+    // 3. Snap weapon & networked CBaseViewModel directly to idle sequence
+    //    before the tick snapshot is sent so the client never sees ACT_VM_DRAW.
+    void **vt = *(void ***)pWeapon;
+    if (!vt) return;
+#ifdef _LINUX
+    typedef void (*IdleFn)(void *);
+    IdleFn idleFn = (IdleFn)vt[INSDM_VT_WEAPON_IDLE];
+    if (idleFn) idleFn(pWeapon);
+#else
+    typedef void (__thiscall *IdleFn)(void *);
+    IdleFn idleFn = (IdleFn)vt[INSDM_VT_WEAPON_IDLE];
+    if (idleFn) idleFn(pWeapon);
 #endif
 }
 

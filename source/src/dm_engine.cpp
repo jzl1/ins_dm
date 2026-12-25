@@ -24,6 +24,7 @@
 #include "variant_t.h"
 
 #include "dm_engine.h"
+#include "dm_hooks.h"
 
 #ifdef _LINUX
 #include <stdint.h>
@@ -481,8 +482,11 @@ void DM_SetPlayerRenderAlpha(int client, bool translucent, int alpha)
         DM_MarkEdictChanged(ed);
 }
 
+static float s_flAllowWaveUntil[3] = { 0.0f, 0.0f, 0.0f };
+
 void DM_ResetCachedOffsets()
 {
+    memset(s_flAllowWaveUntil, 0, sizeof(s_flAllowWaveUntil));
     s_off_PlayTeam_TeamNum = -1;
     s_off_PlayTeam_StartReinforce = -1;
     s_off_PlayTeam_ReinforcementsLeft = -1;
@@ -753,30 +757,78 @@ void DM_MarkEdictChanged(edict_t *ed)
 
 void DM_ForceTeamReinforcementWave(int teamNum)
 {
-    if (!g_pGlobals || s_off_PlayTeam_StartReinforce < 0) return;
+    if (!g_pGlobals || s_off_PlayTeam_StartReinforce <= 0) return;
     CBaseEntity *teamEnt = NULL;
     edict_t *ed = FindPlayTeamEdict(teamNum, &teamEnt);
     if (!ed || !teamEnt) return;
+    if (teamNum >= 0 && teamNum < 3)
+        s_flAllowWaveUntil[teamNum] = g_pGlobals->curtime + 0.25f;
     *(float *)((char *)teamEnt + s_off_PlayTeam_StartReinforce) = g_pGlobals->curtime - 9999.0f;
-    if (s_off_PlayTeam_ReinforcementsLeft >= 0)
-        *(int *)((char *)teamEnt + s_off_PlayTeam_ReinforcementsLeft) = 99;
+    if (s_off_PlayTeam_ReinforcementsLeft > 0)
+    {
+        int *pLeft = (int *)((char *)teamEnt + s_off_PlayTeam_ReinforcementsLeft);
+        pLeft[0] = 99;
+        pLeft[1] = 99;
+    }
     DM_MarkEdictChanged(ed);
 }
 
 void DM_KeepTeamReinforcementsFull()
 {
-    if (s_off_PlayTeam_ReinforcementsLeft < 0) return;
+    if (s_off_PlayTeam_ReinforcementsLeft <= 0 && s_off_PlayTeam_StartReinforce <= 0)
+        return;
+
+    float now = g_pGlobals ? g_pGlobals->curtime : 0.0f;
     for (int t = INS_TEAM_ONE; t <= INS_TEAM_TWO; t++)
     {
         CBaseEntity *teamEnt = NULL;
         edict_t *ed = FindPlayTeamEdict(t, &teamEnt);
         if (!ed || !teamEnt) continue;
-        int *pLeft = (int *)((char *)teamEnt + s_off_PlayTeam_ReinforcementsLeft);
-        if (*pLeft < 50)
+
+        bool changed = false;
+
+        // Keep both squad reinforcement counters topped up so CheckDeathRoundWin
+        // never ends the round while DM is running.
+        if (s_off_PlayTeam_ReinforcementsLeft > 0)
         {
-            *pLeft = 99;
-            DM_MarkEdictChanged(ed);
+            int *pLeft = (int *)((char *)teamEnt + s_off_PlayTeam_ReinforcementsLeft);
+            for (int sq = 0; sq < 2; sq++)
+            {
+                if (pLeft[sq] < 50)
+                {
+                    pLeft[sq] = 99;
+                    changed = true;
+                }
+            }
         }
+
+        // Suppress stock timed team reinforcement waves (m_flStartReinforcementTime != 0)
+        // unless a last-resort fallback wave was intentionally armed. This prevents
+        // CPlayTeam::CheckReinforcements() -> DoReinforcement() -> SendReinforcementMsg()
+        // from spamming "Reinforcements Deployed!" in the top-right HUD and pulling dead
+        // players out of their individual DM respawn delay early.
+        if (s_off_PlayTeam_StartReinforce > 0)
+        {
+            float allowUntil = (g_pGlobals != NULL && t >= 0 && t < 3) ? s_flAllowWaveUntil[t] : 0.0f;
+            float *pStart = (float *)((char *)teamEnt + s_off_PlayTeam_StartReinforce);
+            if (DM_ShouldClearReinforcementTimer(*pStart, now, allowUntil))
+            {
+                *pStart = 0.0f;
+                changed = true;
+            }
+
+            bool allowFallback = (allowUntil > 0.0f && now < allowUntil);
+            unsigned char *pEmerg = (unsigned char *)teamEnt + s_off_PlayTeam_StartReinforce
+                                    + INSDM_PLAYTEAM_EMERGENCY_REINFORCE_DELTA;
+            if (!allowFallback && *pEmerg != 0)
+            {
+                *pEmerg = 0;
+                changed = true;
+            }
+        }
+
+        if (changed)
+            DM_MarkEdictChanged(ed);
     }
 }
 
@@ -1083,17 +1135,56 @@ bool DM_PlayerSpawn(CBaseEntity *pPlayer)
     if (!pPlayer) return false;
     void **vt = *(void ***)pPlayer;
     if (!vt) return false;
+
+    if (s_off_PlayTeam_StartReinforce < 0)
+        DM_RefreshCachedOffsets();
+
+    // Temporarily mark the player's CPlayTeam as deploying (m_bIsDeploying = 1)
+    // so CINSRules::PlayerSpawnType() returns PSPAWN_ALIVE (0) instead of
+    // PSPAWN_OBSERVER (2) after the first wave. That allows CINSPlayer::Spawn()
+    // to revive the individual player directly without falling back to
+    // CPlayTeam::DoReinforcement() (which emits "ReinforceMsg" ->
+    // "Reinforcements Deployed!" in the top-right HUD).
+    unsigned char *pDeploying = NULL;
+    unsigned char origDeploying = 0;
+    if (s_off_PlayTeam_StartReinforce > 0)
+    {
+        int cli = DM_EntIndexOfBaseEntity(pPlayer);
+        int team = (cli > 0) ? DM_GetPlayerTeam(cli) : 0;
+        if (team == INS_TEAM_ONE || team == INS_TEAM_TWO)
+        {
+            CBaseEntity *teamEnt = DM_FindPlayTeamEntity(team);
+            if (teamEnt)
+            {
+                pDeploying = (unsigned char *)teamEnt + s_off_PlayTeam_StartReinforce
+                             + INSDM_PLAYTEAM_IS_DEPLOYING_DELTA;
+                origDeploying = *pDeploying;
+                *pDeploying = 1;
+            }
+        }
+    }
+
 #ifdef _LINUX
     typedef void (*SpawnFn)(void *);
     SpawnFn fn = (SpawnFn)vt[INSDM_VT_PLAYER_SPAWN];
-    if (!fn) return false;
+    if (!fn)
+    {
+        if (pDeploying) *pDeploying = origDeploying;
+        return false;
+    }
     fn(pPlayer);
+    if (pDeploying) *pDeploying = origDeploying;
     return true;
 #else
     typedef void (__thiscall *SpawnFn)(void *);
     SpawnFn fn = (SpawnFn)vt[INSDM_VT_PLAYER_SPAWN];
-    if (!fn) return false;
+    if (!fn)
+    {
+        if (pDeploying) *pDeploying = origDeploying;
+        return false;
+    }
     fn(pPlayer);
+    if (pDeploying) *pDeploying = origDeploying;
     return true;
 #endif
 }

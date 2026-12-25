@@ -91,6 +91,15 @@ bool DM_ShouldApplySpawnProtectionVisual(float durationSec, int alpha)
     return (durationSec > 0.0f) && (DM_ClampSpawnProtectionAlpha(alpha) < 255);
 }
 
+bool DM_ShouldClearReinforcementTimer(float startReinforceTime, float now, float allowFallbackUntil)
+{
+    if (startReinforceTime == 0.0f)
+        return false;
+    if (allowFallbackUntil > 0.0f && now < allowFallbackUntil)
+        return false;
+    return true;
+}
+
 #ifndef TESTING_NATIVE
 #include "tier0/dbg.h"
 #include "eiface.h"
@@ -789,12 +798,16 @@ void DM_TickRespawns(bool allowRespawns)
                 {
                     // Arm wave fallback 0.35s later if Spawn() yielded dead state
                     s_flWaveFallbackAt[i] = now + 0.35f;
+                    if (insdm_debug.GetBool())
+                        Msg("[ins_dm] Direct Spawn() left client %d dead; arming wave fallback\n", i);
                 }
             }
         }
         else if (s_flWaveFallbackAt[i] > 0.0f && now >= s_flWaveFallbackAt[i])
         {
             s_flWaveFallbackAt[i] = 0.0f;
+            if (insdm_debug.GetBool())
+                Msg("[ins_dm] Executing fallback reinforcement wave for client %d (team %d)\n", i, team);
             DM_ForceTeamReinforcementWave(team);
         }
     }

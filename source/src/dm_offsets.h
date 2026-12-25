@@ -163,10 +163,17 @@
 #define INSDM_RMODE_ROUND_EXTENDED_OFFSET          60
 #define INSDM_RMODE_STATUS_ENDING_BIT              4
 
-// ---- CPlayTeam Linux fallback SendProp offsets (dynamic SendTable preferred)
+// ---- CPlayTeam field deltas & Linux fallback SendProp offsets --------------
+// Verified in server_i486.i64 (IsDeploying=0x3B6, StartReinforce=0x3BC,
+// Emergency=0x3C0, ReinforcementsLeft=0x3C8) and server.i64
+// (IsDeploying=0x3A2, StartReinforce=0x3A8, Emergency=0x3AC,
+// ReinforcementsLeft=0x3B4): both deltas are identical on Linux & Windows.
+#define INSDM_PLAYTEAM_IS_DEPLOYING_DELTA          (-6)
+#define INSDM_PLAYTEAM_EMERGENCY_REINFORCE_DELTA   (4)
+
 #define INSDM_LINUX_M_I_TEAM_NUM                   0x270
-#define INSDM_LINUX_M_FL_START_REINFORCE           0x3AC
-#define INSDM_LINUX_M_I_REINFORCEMENTS_LEFT        0x3B0
+#define INSDM_LINUX_M_FL_START_REINFORCE           0x3BC
+#define INSDM_LINUX_M_I_REINFORCEMENTS_LEFT        0x3C8
 
 // ---- Engine constants ------------------------------------------------------
 #define INSDM_MAX_PLAYERS                          64

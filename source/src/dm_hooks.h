@@ -33,6 +33,7 @@ void DM_TickSpawnProtection();
 void DM_ClearAllSpawnProtection();
 
 // Individual per-player respawn queue
+bool DM_ShouldClearReinforcementTimer(float startReinforceTime, float now, float allowFallbackUntil);
 void DM_SchedulePlayerRespawn(int client, float delaySec);
 void DM_CancelPlayerRespawn(int client);
 void DM_ClearAllRespawns();

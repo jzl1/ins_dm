@@ -328,6 +328,18 @@ static void TestSpawnProtectionVisualLogic()
     CHECK(DM_ShouldApplySpawnProtectionVisual(1.5f, 0), "positive duration + alpha 0 enables visual");
 }
 
+static void TestReinforcementTimerSuppression()
+{
+    CHECK(!DM_ShouldClearReinforcementTimer(0.0f, 100.0f, 0.0f),
+          "already-zero reinforcement timer needs no write");
+    CHECK(DM_ShouldClearReinforcementTimer(95.0f, 100.0f, 0.0f),
+          "active stock wave timer is cleared when no fallback is armed");
+    CHECK(!DM_ShouldClearReinforcementTimer(-9899.0f, 100.0f, 100.25f),
+          "fallback wave timer is preserved during grace window");
+    CHECK(DM_ShouldClearReinforcementTimer(-9899.0f, 100.30f, 100.25f),
+          "fallback wave timer is cleared once grace window expires");
+}
+
 int main()
 {
     printf("Running ins_dm native unit tests...\n");
@@ -339,6 +351,7 @@ int main()
     TestTDMAndFFAMatchLogic();
     TestMapBarrierActions();
     TestSpawnProtectionVisualLogic();
+    TestReinforcementTimerSuppression();
     printf("Result: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

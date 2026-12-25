@@ -1,0 +1,38 @@
+# ==============================================================================
+# ins_dm Git Ignore Configuration
+# ==============================================================================
+
+# --- Visual Studio & IDE Caches ---
+.vs/
+*.db
+*.sqlite
+*.vsidx
+*.opendb
+*.VC.db
+
+# --- Compiled Binaries & Plugins ---
+*.dll
+*.so
+*.smx
+
+# --- MSVC / GCC Intermediate Build Artifacts ---
+build/
+linux/build/
+*.obj
+*.o
+*.exp
+*.lib
+*.def
+*.pdb
+*.ilk
+*.idb
+
+# --- Test Binary Harnesses & Artifacts ---
+source/test/*.exe
+source/test/*.obj
+source/test/test_dm_logic
+
+# --- Temporary & Diagnostic Files ---
+temp/
+*.tmp
+*.log

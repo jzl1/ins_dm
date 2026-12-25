@@ -1,0 +1,122 @@
+// ============================================================================
+// dm_offsets.h - Verified Windows (server.dll) & Linux (server_i486.so)
+//                vtable indices, struct offsets, and engine constants for
+//                Insurgency: Modern Infantry Combat (Source 2006 / Ep1).
+//
+// All indices verified against:
+//   - F:\claude\re\server.i64       (PE32 x86, MSVC thiscall)
+//   - F:\claude\re\server_i486.i64  (ELF32 i386, GCC cdecl)
+// ============================================================================
+#pragma once
+
+// ---- Insurgency MIC team IDs -----------------------------------------------
+#define INS_TEAM_UNASSIGNED  0
+#define INS_TEAM_ONE         1
+#define INS_TEAM_TWO         2
+#define INS_TEAM_SPECTATOR   3
+
+// ---- Game modes controlled via `ins_dm set mode <0|1|2>` -------------------
+#define DM_MODE_OFF          0
+#define DM_MODE_TDM          1
+#define DM_MODE_FFA          2
+
+// ---- CINSRules::PlayerRelationship return values ---------------------------
+// Verified in server_i486.i64 (0x4097e8) & server.i64 (0x1000abd0):
+// returns (OnSameTeam(a, b) == 0) -> 0 = teammate, 1 = not teammate (enemy)
+#define INS_REL_TEAMMATE     0
+#define INS_REL_NOTTEAMMATE  1
+
+// ---- CINSRules vtable slot indices -----------------------------------------
+#ifdef _LINUX
+  #define INSDM_VT_RULES_FPLAYER_CAN_TAKE_DAMAGE   21
+  #define INSDM_VT_RULES_PLAYER_SPAWN              34
+  #define INSDM_VT_RULES_PLAYER_KILLED             37
+  #define INSDM_VT_RULES_PLAYER_RELATIONSHIP       38
+  #define INSDM_VT_RULES_OBJ_CAPTURE_ALLOWED       43
+#else
+  #define INSDM_VT_RULES_FPLAYER_CAN_TAKE_DAMAGE   20
+  #define INSDM_VT_RULES_PLAYER_SPAWN              33
+  #define INSDM_VT_RULES_PLAYER_KILLED             36
+  #define INSDM_VT_RULES_PLAYER_RELATIONSHIP       37
+  #define INSDM_VT_RULES_OBJ_CAPTURE_ALLOWED       42
+#endif
+
+// ---- CINSPlayer vtable slot indices ----------------------------------------
+#ifdef _LINUX
+  #define INSDM_VT_PLAYER_SPAWN                    23
+  #define INSDM_VT_PLAYER_ACCEPT_INPUT             35
+  #define INSDM_VT_PLAYER_TELEPORT                 92
+  #define INSDM_VT_PLAYER_REMOVE_ALL_ITEMS         213
+  #define INSDM_VT_PLAYER_WEAPON_SWITCH            218
+  #define INSDM_VT_PLAYER_REMOVE_ALL_WEAPONS       227
+  #define INSDM_VT_PLAYER_BUMP_WEAPON              262
+  #define INSDM_VT_PLAYER_NOTE_WEAPON_FIRED        277
+  #define INSDM_VT_PLAYER_CHANGE_TEAM              281
+  #define INSDM_VT_PLAYER_ADD_WEAPON               302
+#else
+  #define INSDM_VT_PLAYER_SPAWN                    22
+  #define INSDM_VT_PLAYER_ACCEPT_INPUT             34
+  #define INSDM_VT_PLAYER_TELEPORT                 91
+  #define INSDM_VT_PLAYER_REMOVE_ALL_ITEMS         212
+  #define INSDM_VT_PLAYER_WEAPON_SWITCH            217
+  #define INSDM_VT_PLAYER_REMOVE_ALL_WEAPONS       226
+  #define INSDM_VT_PLAYER_BUMP_WEAPON              261
+  #define INSDM_VT_PLAYER_NOTE_WEAPON_FIRED        276
+  #define INSDM_VT_PLAYER_CHANGE_TEAM              280
+  // On Windows MSVC, AddWeapon is vtable[0] on secondary subobject at +2644,
+  // or we call CreateWeapon via verified .text signature directly on CINSPlayer*.
+  #define INSDM_WIN_PLAYER_WEAPON_SUBOBJ_OFFSET    2644
+#endif
+
+// ---- CWeaponBallisticBase / CBaseCombatWeapon vtable slots -----------------
+#ifdef _LINUX
+  #define INSDM_VT_WEAPON_GET_WEAPON_ID            180
+  #define INSDM_VT_WEAPON_GIVE_CLIP                187
+  #define INSDM_VT_WEAPON_SET_CLIP_COUNT           188
+  #define INSDM_VT_WEAPON_GIVE_AMMO                189
+  #define INSDM_VT_WEAPON_SET_AMMO                 190
+  #define INSDM_VT_WEAPON_REMOVE_CLIPS             191
+#else
+  #define INSDM_VT_WEAPON_GET_WEAPON_ID            179
+  #define INSDM_VT_WEAPON_GIVE_CLIP                186
+  #define INSDM_VT_WEAPON_SET_CLIP_COUNT           187
+  #define INSDM_VT_WEAPON_GIVE_AMMO                188
+  #define INSDM_VT_WEAPON_SET_AMMO                 189
+  #define INSDM_VT_WEAPON_REMOVE_CLIPS             190
+#endif
+
+// ---- CINSRules / CRunningMode field offsets --------------------------------
+// Verified in server_i486.i64 (CRunningMode::Think @ 0x521e54) & ins_utilities:
+#ifdef _LINUX
+  #define INSDM_RULES_MODE_INDEX_OFFSET            0xD4
+  #define INSDM_RULES_MODE_TABLE_OFFSET            0xD8
+#else
+  #define INSDM_RULES_MODE_INDEX_OFFSET            0xD8
+  #define INSDM_RULES_MODE_TABLE_OFFSET            0xDC
+#endif
+
+// CRunningMode fields (verified in CRunningMode::Think & UpdateConsoleValues):
+//   +4   bool  m_bObjectivesEnabled
+//   +48  int   m_iTimerType (0 = off, 1 = roundtimer, 2 = imc roundlength)
+//   +52  float m_flRoundStartTime
+//   +56  int   m_iRoundLength
+//   +60  bool  m_bRoundExtended
+#define INSDM_RMODE_OBJ_ENABLED_OFFSET             4
+#define INSDM_RMODE_TIMER_TYPE_OFFSET              48
+#define INSDM_RMODE_ROUND_START_OFFSET             52
+#define INSDM_RMODE_ROUND_LENGTH_OFFSET            56
+#define INSDM_RMODE_ROUND_EXTENDED_OFFSET          60
+
+// ---- CPlayTeam Linux fallback SendProp offsets (dynamic SendTable preferred)
+#define INSDM_LINUX_M_I_TEAM_NUM                   0x270
+#define INSDM_LINUX_M_FL_START_REINFORCE           0x3AC
+#define INSDM_LINUX_M_I_REINFORCEMENTS_LEFT        0x3B0
+
+// ---- Engine constants ------------------------------------------------------
+#define INSDM_MAX_PLAYERS                          64
+#define INSDM_VERSION_NUM                          "0.1.0"
+#ifdef BUILD_TIMESTAMP
+  #define INSDM_VERSION INSDM_VERSION_NUM " (" BUILD_TIMESTAMP ")"
+#else
+  #define INSDM_VERSION INSDM_VERSION_NUM " (" __DATE__ " " __TIME__ ")"
+#endif

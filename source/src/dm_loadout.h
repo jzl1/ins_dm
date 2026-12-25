@@ -1,0 +1,70 @@
+// ============================================================================
+// dm_loadout.h - Verified Insurgency MIC weapon catalog, per-player DM
+//                loadouts, native ShowMenu + menuselect (!guns), external
+//                `ins_dm loadout` command, auto-slotting, and kill refill.
+// ============================================================================
+#pragma once
+
+enum DMWeaponSlot
+{
+    DMWPN_PRIMARY = 0,
+    DMWPN_SECONDARY = 1,
+    DMWPN_GRENADE = 2
+};
+
+struct DMWeaponDef
+{
+    int         id;
+    const char *shortName;   // e.g. "ak47", "m4", "m9"
+    const char *displayName; // e.g. "AK-47", "M4A1", "M9 Beretta"
+    int         slot;
+    int         clipSize;
+    int         spareClips;
+    bool        isExplosive;
+};
+
+struct DMPlayerLoadout
+{
+    int  primaryId;
+    int  secondaryId;
+    bool initialized;
+};
+
+enum DMMenuState
+{
+    DMMENU_NONE = 0,
+    DMMENU_MAIN = 1,
+    DMMENU_PRIMARY = 2,
+    DMMENU_SECONDARY = 3
+};
+
+// Pure testable catalog & lookup helpers
+const DMWeaponDef *DM_GetWeaponCatalog(int *outCount);
+const DMWeaponDef *DM_FindWeaponById(int weaponId);
+const DMWeaponDef *DM_FindWeaponByName(const char *name);
+int                DM_GetWeaponClipSize(int weaponId);
+int                DM_CollectAllowedWeapons(int slot, bool allowExplosives,
+                                            const DMWeaponDef **outList, int maxOut);
+
+#ifndef TESTING_NATIVE
+void DM_LoadoutResetAll();
+void DM_LoadoutOnClientConnect(int client);
+void DM_LoadoutOnClientDisconnect(int client);
+
+// Apply player's DM loadout (strips class weapons and equips chosen primary + secondary)
+void DM_LoadoutApplyToPlayer(int client);
+
+// Refill active weapon magazine on kill (if enabled)
+void DM_LoadoutOnPlayerKill(int attackerClient);
+
+// Native ShowMenu UI (`!guns` / `guns` / `menuselect`)
+void DM_LoadoutOpenMenu(int client);
+bool DM_LoadoutHandleMenuSelect(int client, int key); // returns true if consumed
+
+// External / scriptable command: `ins_dm loadout <userid> <primary> [secondary]`
+bool DM_LoadoutSetByCommand(int userid, const char *primaryName, const char *secondaryName,
+                            char *errOut, int errSize);
+
+// Auto-slot idle/unassigned joiners so players enter DM immediately
+void DM_LoadoutTickAutoSlot();
+#endif

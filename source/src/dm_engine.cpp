@@ -1,0 +1,1089 @@
+// ============================================================================
+// dm_engine.cpp - Cross-platform engine helpers, SendProps, usermessages,
+//                 and verified CINSPlayer / CWeaponBallisticBase calls.
+// ============================================================================
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "tier0/dbg.h"
+#include "interface.h"
+#include "eiface.h"
+#include "edict.h"
+#include "iserverentity.h"
+#include "iserverunknown.h"
+#include "server_class.h"
+#include "dt_send.h"
+#include "convar.h"
+#include "icvar.h"
+#include "dlls/iplayerinfo.h"
+#include "engine/IEngineTrace.h"
+#include "irecipientfilter.h"
+#include "bitbuf.h"
+#include "datamap.h"
+#include "variant_t.h"
+
+#include "dm_engine.h"
+
+#ifdef _LINUX
+#include <stdint.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <dlfcn.h>
+#include <link.h>
+
+static int FindServerSoCallback(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    if (!info || !info->dlpi_name || !info->dlpi_name[0]) return 0;
+    if (strstr(info->dlpi_name, "server_i486.so") != NULL ||
+        strstr(info->dlpi_name, "server.so") != NULL)
+    {
+        char *out = (char *)data;
+        strncpy(out, info->dlpi_name, 511);
+        out[511] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static void *ResolveLinuxServerSymbol(const char *symName)
+{
+    if (!symName || !symName[0]) return NULL;
+    void *p = dlsym(RTLD_DEFAULT, symName);
+    if (p) return p;
+
+    static void *s_serverHandle = NULL;
+    static bool  s_triedOpen = false;
+    if (!s_triedOpen)
+    {
+        s_triedOpen = true;
+        char soPath[512] = {0};
+        dl_iterate_phdr(FindServerSoCallback, soPath);
+        if (soPath[0])
+            s_serverHandle = dlopen(soPath, RTLD_NOLOAD | RTLD_LAZY);
+    }
+    return s_serverHandle ? dlsym(s_serverHandle, symName) : NULL;
+}
+
+static bool SetMemProtect(void *addr, size_t size, int prot)
+{
+    long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) pageSize = 4096;
+    uintptr_t start = (uintptr_t)addr;
+    uintptr_t base = start & ~((uintptr_t)pageSize - 1);
+    size_t span = ((start - base) + size + (size_t)pageSize - 1) & ~((size_t)pageSize - 1);
+    return mprotect((void *)base, span, prot) == 0;
+}
+
+bool DM_MakeWritable(void *addr, size_t size, unsigned long *oldProtect)
+{
+    if (oldProtect) *oldProtect = 0;
+    return SetMemProtect(addr, size, PROT_READ | PROT_WRITE);
+}
+
+bool DM_RestoreProtection(void *addr, size_t size, unsigned long oldProtect, bool code)
+{
+    (void)oldProtect;
+    return SetMemProtect(addr, size, code ? (PROT_READ | PROT_EXEC) : PROT_READ);
+}
+#else
+extern "C" {
+    unsigned long __stdcall VirtualProtect(void *lpAddress, unsigned long dwSize, unsigned long flNewProtect, unsigned long *lpflOldProtect);
+    void *__stdcall GetModuleHandleA(const char *lpModuleName);
+}
+#define PAGE_READWRITE 4
+
+bool DM_MakeWritable(void *addr, size_t size, unsigned long *oldProtect)
+{
+    unsigned long dummy = 0;
+    return VirtualProtect(addr, (unsigned long)size, PAGE_READWRITE, oldProtect ? oldProtect : &dummy) != 0;
+}
+
+bool DM_RestoreProtection(void *addr, size_t size, unsigned long oldProtect, bool code)
+{
+    (void)code;
+    unsigned long dummy = 0;
+    return VirtualProtect(addr, (unsigned long)size, oldProtect, &dummy) != 0;
+}
+
+static unsigned char *FindWindowsPatternInRange(const unsigned char *start,
+                                                size_t size,
+                                                const unsigned char *pattern,
+                                                const char *mask,
+                                                size_t patternSize)
+{
+    if (!start || !pattern || !mask || patternSize == 0 || size < patternSize)
+        return NULL;
+    for (size_t i = 0; i <= size - patternSize; i++)
+    {
+        bool match = true;
+        for (size_t j = 0; j < patternSize; j++)
+        {
+            if (mask[j] != '?' && start[i + j] != pattern[j])
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+            return (unsigned char *)(start + i);
+    }
+    return NULL;
+}
+
+static bool GetWindowsTextRange(unsigned char **textStart, size_t *textSize)
+{
+    unsigned char *module = (unsigned char *)GetModuleHandleA("server.dll");
+    if (!module || !textStart || !textSize)
+        return false;
+
+    unsigned long peOffset = *(unsigned long *)(module + 0x3C);
+    unsigned char *nt = module + peOffset;
+    if (*(unsigned long *)nt != 0x00004550UL)
+        return false;
+
+    unsigned short sectionCount = *(unsigned short *)(nt + 0x06);
+    unsigned short optionalHeaderSize = *(unsigned short *)(nt + 0x14);
+    unsigned char *section = nt + 0x18 + optionalHeaderSize;
+
+    for (unsigned short i = 0; i < sectionCount; i++, section += 40)
+    {
+        if (memcmp(section, ".text", 5) != 0)
+            continue;
+        unsigned long virtualSize = *(unsigned long *)(section + 0x08);
+        unsigned long virtualAddress = *(unsigned long *)(section + 0x0C);
+        unsigned long rawSize = *(unsigned long *)(section + 0x10);
+        unsigned long scanSize = virtualSize > rawSize ? virtualSize : rawSize;
+        if (scanSize == 0)
+            return false;
+        *textStart = module + virtualAddress;
+        *textSize = scanSize;
+        return true;
+    }
+    return false;
+}
+
+unsigned char *DM_FindWindowsTextPattern(const unsigned char *pattern,
+                                         const char *mask,
+                                         size_t patternSize)
+{
+    unsigned char *textStart = NULL;
+    size_t textSize = 0;
+    if (!GetWindowsTextRange(&textStart, &textSize))
+        return NULL;
+    return FindWindowsPatternInRange(textStart, textSize, pattern, mask, patternSize);
+}
+
+static void **FindWindowsGameRulesGlobalFromModeAccessors()
+{
+    static const unsigned char pattern[] = {
+        0xA1, 0x00, 0x00, 0x00, 0x00,
+        0x83, 0xB8, 0xD8, 0x00, 0x00, 0x00, 0x02,
+        0x74, 0x00
+    };
+    static const char mask[] = "x????xxxxxxxx?";
+
+    unsigned char *textStart = NULL;
+    size_t textSize = 0;
+    if (!GetWindowsTextRange(&textStart, &textSize))
+        return NULL;
+
+    unsigned char *cursor = textStart;
+    size_t remaining = textSize;
+    unsigned long candidate = 0;
+    int matches = 0;
+    while (remaining >= sizeof(pattern))
+    {
+        unsigned char *hit = FindWindowsPatternInRange(cursor, remaining, pattern, mask, sizeof(pattern));
+        if (!hit) break;
+        unsigned long globalAddress = *(unsigned long *)(hit + 1);
+        if (!candidate) candidate = globalAddress;
+        if (globalAddress != candidate) return NULL;
+        matches++;
+        size_t consumed = (size_t)(hit - cursor) + 1;
+        cursor = hit + 1;
+        remaining -= consumed;
+    }
+    return (matches >= 4 && candidate) ? (void **)candidate : NULL;
+}
+#endif
+
+// ---- Cached GameRules & SendProp offsets -----------------------------------
+static void **s_pGameRulesGlobal = NULL;
+static bool   s_bGameRulesSearchDone = false;
+
+static int s_off_PlayTeam_TeamNum = -1;
+static int s_off_PlayTeam_StartReinforce = -1;
+static int s_off_PlayTeam_ReinforcementsLeft = -1;
+static int s_off_PlayTeam_Score = -1;
+
+static int s_off_Player_Health = -1;
+static int s_off_Player_LifeState = -1;
+static int s_off_Player_TeamNum = -1;
+static int s_off_Player_ActiveWeapon = -1;
+static int s_off_Player_Squad = -1;
+static int s_off_Player_Slot = -1;
+
+static int s_off_Weapon_Clip = -1;
+
+static char s_szTeamName[4][32] = { "Unassigned", "Team 1", "Team 2", "Spectator" };
+
+// ---- Usermessage IDs -------------------------------------------------------
+static int s_umTextMsg  = -1;
+static int s_umHudMsg   = -1;
+static int s_umShowMenu = -1;
+static int s_umHintText = -1;
+static int s_umSayText  = -1;
+
+// ---- GameRules resolution --------------------------------------------------
+static bool ResolveGameRulesGlobal()
+{
+    if (s_pGameRulesGlobal) return true;
+    if (s_bGameRulesSearchDone) return false;
+    s_bGameRulesSearchDone = true;
+
+#ifdef _LINUX
+    s_pGameRulesGlobal = (void **)ResolveLinuxServerSymbol("g_pGameRules");
+#else
+    static const unsigned char signature[] = {
+        0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x85, 0xC9,
+        0x74, 0x00, 0x8B, 0x01, 0x6A, 0x01, 0xFF, 0x50
+    };
+    static const char mask[] = "xx????xxx?xxxxxx";
+    unsigned char *match = DM_FindWindowsTextPattern(signature, mask, sizeof(signature));
+    if (match)
+    {
+        unsigned long addr = *(unsigned long *)(match + 2);
+        if (addr) s_pGameRulesGlobal = (void **)addr;
+    }
+    if (!s_pGameRulesGlobal)
+        s_pGameRulesGlobal = FindWindowsGameRulesGlobalFromModeAccessors();
+#endif
+
+    if (s_pGameRulesGlobal)
+        Msg("[ins_dm] Resolved g_pGameRules global @ %p\n", (void *)s_pGameRulesGlobal);
+    else
+        Msg("[ins_dm] WARNING: failed to resolve g_pGameRules\n");
+
+    return s_pGameRulesGlobal != NULL;
+}
+
+void *DM_GetGameRules()
+{
+    if (!ResolveGameRulesGlobal()) return NULL;
+    return *s_pGameRulesGlobal;
+}
+
+void *DM_GetRunningMode()
+{
+    void *rules = DM_GetGameRules();
+    if (!rules) return NULL;
+    int modeIdx = *(int *)((char *)rules + INSDM_RULES_MODE_INDEX_OFFSET);
+    if (modeIdx != 2) return NULL;
+    return *(void **)((char *)rules + INSDM_RULES_MODE_TABLE_OFFSET + 2 * (int)sizeof(void *));
+}
+
+bool DM_IsRunningModeActive()
+{
+    return DM_GetRunningMode() != NULL;
+}
+
+// ---- Recursive SendTable search --------------------------------------------
+static int FindPropInSendTable(SendTable *pTable, const char *propName, int baseOffset)
+{
+    if (!pTable || !propName) return -1;
+    int n = pTable->GetNumProps();
+    for (int i = 0; i < n; i++)
+    {
+        SendProp *prop = pTable->GetProp(i);
+        if (!prop) continue;
+        const char *name = prop->GetName();
+        if (name && strcmp(name, propName) == 0)
+            return baseOffset + prop->GetOffset();
+        if (prop->GetType() == DPT_DataTable && prop->GetDataTable())
+        {
+            int sub = FindPropInSendTable(prop->GetDataTable(), propName, baseOffset + prop->GetOffset());
+            if (sub >= 0) return sub;
+        }
+    }
+    return -1;
+}
+
+int DM_FindSendPropOffset(const char *serverClassName, const char *propName)
+{
+    if (!g_pEngine || !serverClassName || !propName) return -1;
+    int maxEnts = g_pEngine->GetEntityCount();
+    for (int i = 1; i < maxEnts; i++)
+    {
+        edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
+        if (!ed || ed->IsFree()) continue;
+        IServerNetworkable *net = ed->GetNetworkable();
+        if (!net) continue;
+        ServerClass *sc = net->GetServerClass();
+        if (!sc || !sc->GetName()) continue;
+        if (strcmp(sc->GetName(), serverClassName) == 0)
+            return FindPropInSendTable(sc->m_pTable, propName, 0);
+    }
+    return -1;
+}
+
+void DM_ResetCachedOffsets()
+{
+    s_off_PlayTeam_TeamNum = -1;
+    s_off_PlayTeam_StartReinforce = -1;
+    s_off_PlayTeam_ReinforcementsLeft = -1;
+    s_off_PlayTeam_Score = -1;
+    s_off_Player_Health = -1;
+    s_off_Player_LifeState = -1;
+    s_off_Player_TeamNum = -1;
+    s_off_Player_ActiveWeapon = -1;
+    s_off_Player_Squad = -1;
+    s_off_Player_Slot = -1;
+    s_off_Weapon_Clip = -1;
+}
+
+void DM_RefreshCachedOffsets()
+{
+    if (!g_pEngine) return;
+
+    if (s_off_PlayTeam_StartReinforce < 0)
+    {
+        s_off_PlayTeam_TeamNum = DM_FindSendPropOffset("CPlayTeam", "m_iTeamNum");
+        s_off_PlayTeam_StartReinforce = DM_FindSendPropOffset("CPlayTeam", "m_flStartReinforcementTime");
+        s_off_PlayTeam_ReinforcementsLeft = DM_FindSendPropOffset("CPlayTeam", "m_iReinforcementsLeft");
+        s_off_PlayTeam_Score = DM_FindSendPropOffset("CPlayTeam", "m_iScore");
+#ifdef _LINUX
+        if (s_off_PlayTeam_TeamNum < 0) s_off_PlayTeam_TeamNum = INSDM_LINUX_M_I_TEAM_NUM;
+        if (s_off_PlayTeam_StartReinforce < 0) s_off_PlayTeam_StartReinforce = INSDM_LINUX_M_FL_START_REINFORCE;
+        if (s_off_PlayTeam_ReinforcementsLeft < 0) s_off_PlayTeam_ReinforcementsLeft = INSDM_LINUX_M_I_REINFORCEMENTS_LEFT;
+#endif
+    }
+
+    if (s_off_Player_Health < 0)
+    {
+        s_off_Player_Health = DM_FindSendPropOffset("CINSPlayer", "m_iHealth");
+        s_off_Player_LifeState = DM_FindSendPropOffset("CINSPlayer", "m_lifeState");
+        s_off_Player_TeamNum = DM_FindSendPropOffset("CINSPlayer", "m_iTeamNum");
+        s_off_Player_ActiveWeapon = DM_FindSendPropOffset("CINSPlayer", "m_hActiveWeapon");
+        s_off_Player_Squad = DM_FindSendPropOffset("CINSPlayer", "m_iSquad");
+        s_off_Player_Slot = DM_FindSendPropOffset("CINSPlayer", "m_iSlot");
+    }
+
+    if (s_off_Weapon_Clip < 0)
+    {
+        s_off_Weapon_Clip = DM_FindSendPropOffset("CWeaponBallisticBase", "m_iClip");
+        if (s_off_Weapon_Clip < 0)
+            s_off_Weapon_Clip = DM_FindSendPropOffset("CWeaponBallisticBase", "m_iClip1");
+        if (s_off_Weapon_Clip < 0)
+            s_off_Weapon_Clip = DM_FindSendPropOffset("CWeaponINSBase", "m_iClip1");
+    }
+}
+
+// ---- Player & entity queries -----------------------------------------------
+edict_t *DM_GetPlayerEdict(int client)
+{
+    if (!g_pEngine || !g_pGlobals) return NULL;
+    if (client < 1 || client > g_pGlobals->maxClients) return NULL;
+    edict_t *ed = g_pEngine->PEntityOfEntIndex(client);
+    if (!ed || ed->IsFree()) return NULL;
+    return ed;
+}
+
+CBaseEntity *DM_GetBaseEntity(int entIndex)
+{
+    if (!g_pEngine || entIndex <= 0) return NULL;
+    edict_t *ed = g_pEngine->PEntityOfEntIndex(entIndex);
+    if (!ed || ed->IsFree()) return NULL;
+    IServerUnknown *unk = ed->GetUnknown();
+    return unk ? unk->GetBaseEntity() : NULL;
+}
+
+int DM_EntIndexOfBaseEntity(CBaseEntity *pEnt)
+{
+    if (!pEnt || !g_pEngine || !g_pGlobals) return -1;
+    int maxEnts = g_pEngine->GetEntityCount();
+    // Fast path: check players first (most callers pass CINSPlayer*)
+    int maxCli = g_pGlobals->maxClients;
+    for (int i = 1; i <= maxCli; i++)
+    {
+        edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
+        if (!ed || ed->IsFree()) continue;
+        IServerUnknown *unk = ed->GetUnknown();
+        if (unk && unk->GetBaseEntity() == pEnt) return i;
+    }
+    for (int i = maxCli + 1; i < maxEnts; i++)
+    {
+        edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
+        if (!ed || ed->IsFree()) continue;
+        IServerUnknown *unk = ed->GetUnknown();
+        if (unk && unk->GetBaseEntity() == pEnt) return i;
+    }
+    return -1;
+}
+
+int DM_FindClientByUserId(int userid)
+{
+    if (!g_pEngine || !g_pGlobals || userid <= 0) return -1;
+    for (int i = 1; i <= g_pGlobals->maxClients; i++)
+    {
+        edict_t *ed = DM_GetPlayerEdict(i);
+        if (!ed) continue;
+        if (g_pEngine->GetPlayerUserId(ed) == userid)
+            return i;
+    }
+    return -1;
+}
+
+bool DM_IsClientInGame(int client)
+{
+    edict_t *ed = DM_GetPlayerEdict(client);
+    if (!ed || !g_pPlayerInfoManager) return false;
+    IPlayerInfo *info = g_pPlayerInfoManager->GetPlayerInfo(ed);
+    return info && info->IsConnected();
+}
+
+bool DM_IsClientBot(int client)
+{
+    edict_t *ed = DM_GetPlayerEdict(client);
+    if (!ed || !g_pPlayerInfoManager) return false;
+    IPlayerInfo *info = g_pPlayerInfoManager->GetPlayerInfo(ed);
+    return info && info->IsFakeClient();
+}
+
+bool DM_IsPlayerAlive(int client)
+{
+    edict_t *ed = DM_GetPlayerEdict(client);
+    if (!ed || !g_pPlayerInfoManager) return false;
+    IPlayerInfo *info = g_pPlayerInfoManager->GetPlayerInfo(ed);
+    if (!info || !info->IsConnected() || info->IsDead()) return false;
+    if (s_off_Player_LifeState >= 0)
+    {
+        CBaseEntity *ent = DM_GetBaseEntity(client);
+        if (ent && *(unsigned char *)((char *)ent + s_off_Player_LifeState) != 0)
+            return false;
+    }
+    return info->GetHealth() > 0;
+}
+
+int DM_GetPlayerTeam(int client)
+{
+    edict_t *ed = DM_GetPlayerEdict(client);
+    if (!ed || !g_pPlayerInfoManager) return INS_TEAM_UNASSIGNED;
+    IPlayerInfo *info = g_pPlayerInfoManager->GetPlayerInfo(ed);
+    if (!info || !info->IsConnected()) return INS_TEAM_UNASSIGNED;
+    return info->GetTeamIndex();
+}
+
+int DM_GetPlayerHealth(int client)
+{
+    edict_t *ed = DM_GetPlayerEdict(client);
+    if (!ed || !g_pPlayerInfoManager) return 0;
+    IPlayerInfo *info = g_pPlayerInfoManager->GetPlayerInfo(ed);
+    return (info && info->IsConnected()) ? info->GetHealth() : 0;
+}
+
+void DM_SetPlayerHealth(int client, int hp)
+{
+    if (s_off_Player_Health < 0) return;
+    CBaseEntity *ent = DM_GetBaseEntity(client);
+    if (!ent) return;
+    *(int *)((char *)ent + s_off_Player_Health) = hp;
+}
+
+bool DM_GetPlayerOrigin(int client, Vector &out)
+{
+    edict_t *ed = DM_GetPlayerEdict(client);
+    if (!ed || !g_pPlayerInfoManager) return false;
+    IPlayerInfo *info = g_pPlayerInfoManager->GetPlayerInfo(ed);
+    if (!info || !info->IsConnected()) return false;
+    out = info->GetAbsOrigin();
+    return true;
+}
+
+const char *DM_GetPlayerName(int client)
+{
+    edict_t *ed = DM_GetPlayerEdict(client);
+    if (!ed || !g_pPlayerInfoManager) return "Player";
+    IPlayerInfo *info = g_pPlayerInfoManager->GetPlayerInfo(ed);
+    const char *nm = (info && info->IsConnected()) ? info->GetName() : NULL;
+    return (nm && nm[0]) ? nm : "Player";
+}
+
+int DM_GetPlayerUserId(int client)
+{
+    edict_t *ed = DM_GetPlayerEdict(client);
+    return (ed && g_pEngine) ? g_pEngine->GetPlayerUserId(ed) : -1;
+}
+
+bool DM_PlayerHasSquadSlot(int client)
+{
+    CBaseEntity *ent = DM_GetBaseEntity(client);
+    if (!ent) return false;
+    if (s_off_Player_Squad >= 0 && s_off_Player_Slot >= 0)
+    {
+        int sq = *(int *)((char *)ent + s_off_Player_Squad);
+        int sl = *(int *)((char *)ent + s_off_Player_Slot);
+        return sq >= 0 && sl >= 0;
+    }
+    int team = DM_GetPlayerTeam(client);
+    return team == INS_TEAM_ONE || team == INS_TEAM_TWO;
+}
+
+int DM_GetTeamPlayerCount(int team)
+{
+    if (!g_pGlobals) return 0;
+    int count = 0;
+    for (int i = 1; i <= g_pGlobals->maxClients; i++)
+    {
+        if (DM_IsClientInGame(i) && DM_GetPlayerTeam(i) == team)
+            count++;
+    }
+    return count;
+}
+
+// ---- CPlayTeam helpers -----------------------------------------------------
+CBaseEntity *DM_FindPlayTeamEntity(int teamNum)
+{
+    if (!g_pEngine || s_off_PlayTeam_TeamNum < 0) return NULL;
+    int maxEnts = g_pEngine->GetEntityCount();
+    for (int i = 1; i < maxEnts; i++)
+    {
+        edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
+        if (!ed || ed->IsFree()) continue;
+        IServerNetworkable *net = ed->GetNetworkable();
+        if (!net) continue;
+        ServerClass *sc = net->GetServerClass();
+        if (!sc || !sc->GetName()) continue;
+        if (strcmp(sc->GetName(), "CPlayTeam") != 0 && strcmp(sc->GetName(), "CINSTeam") != 0)
+            continue;
+        IServerUnknown *unk = ed->GetUnknown();
+        CBaseEntity *ent = unk ? unk->GetBaseEntity() : NULL;
+        if (!ent) continue;
+        int t = *(int *)((char *)ent + s_off_PlayTeam_TeamNum);
+        if (t == teamNum)
+            return ent;
+    }
+    return NULL;
+}
+
+void DM_ForceTeamReinforcementWave(int teamNum)
+{
+    if (!g_pGlobals || s_off_PlayTeam_StartReinforce < 0) return;
+    CBaseEntity *teamEnt = DM_FindPlayTeamEntity(teamNum);
+    if (!teamEnt) return;
+    *(float *)((char *)teamEnt + s_off_PlayTeam_StartReinforce) = g_pGlobals->curtime - 9999.0f;
+    if (s_off_PlayTeam_ReinforcementsLeft >= 0)
+        *(int *)((char *)teamEnt + s_off_PlayTeam_ReinforcementsLeft) = 99;
+}
+
+void DM_KeepTeamReinforcementsFull()
+{
+    if (s_off_PlayTeam_ReinforcementsLeft < 0) return;
+    for (int t = INS_TEAM_ONE; t <= INS_TEAM_TWO; t++)
+    {
+        CBaseEntity *teamEnt = DM_FindPlayTeamEntity(t);
+        if (!teamEnt) continue;
+        int *pLeft = (int *)((char *)teamEnt + s_off_PlayTeam_ReinforcementsLeft);
+        if (*pLeft < 50)
+            *pLeft = 99;
+    }
+}
+
+void DM_SetTeamScore(int teamNum, int score)
+{
+    if (s_off_PlayTeam_Score < 0) return;
+    CBaseEntity *teamEnt = DM_FindPlayTeamEntity(teamNum);
+    if (!teamEnt) return;
+    *(int *)((char *)teamEnt + s_off_PlayTeam_Score) = score;
+}
+
+const char *DM_GetTeamDisplayName(int teamNum)
+{
+    if (teamNum >= 0 && teamNum < 4)
+        return s_szTeamName[teamNum];
+    return "Team";
+}
+
+void DM_GetGameDir(char *out, size_t outSize)
+{
+    if (!out || outSize == 0) return;
+    out[0] = 0;
+    if (g_pEngine)
+        g_pEngine->GetGameDir(out, (int)outSize);
+}
+
+void DM_LoadTeamNamesFromImc(const char *mapName)
+{
+    strncpy(s_szTeamName[INS_TEAM_ONE], "Team 1", sizeof(s_szTeamName[1]) - 1);
+    strncpy(s_szTeamName[INS_TEAM_TWO], "Team 2", sizeof(s_szTeamName[2]) - 1);
+
+    if (!mapName || !mapName[0]) return;
+    char gamedir[512];
+    DM_GetGameDir(gamedir, sizeof(gamedir));
+    if (!gamedir[0]) return;
+
+    char path[640];
+    _snprintf(path, sizeof(path), "%s/maps/%s.imc2", gamedir, mapName);
+    path[sizeof(path) - 1] = 0;
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0 || sz > 512000) { fclose(fp); return; }
+
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(fp); return; }
+    size_t got = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    buf[got] = 0;
+
+    // Parse TeamOne and TeamTwo "type" ("TEAM_USMC" / "TEAM_IRAQI")
+    const char *t1 = strstr(buf, "TeamOne");
+    const char *t2 = strstr(buf, "TeamTwo");
+    if (t1)
+    {
+        const char *end = (t2 && t2 > t1) ? t2 : (buf + got);
+        const char *usmc = strstr(t1, "TEAM_USMC");
+        const char *iraq = strstr(t1, "TEAM_IRAQI");
+        if (usmc && usmc < end)
+            strncpy(s_szTeamName[INS_TEAM_ONE], "USMC", sizeof(s_szTeamName[1]) - 1);
+        else if (iraq && iraq < end)
+            strncpy(s_szTeamName[INS_TEAM_ONE], "Insurgents", sizeof(s_szTeamName[1]) - 1);
+    }
+    if (t2)
+    {
+        const char *usmc = strstr(t2, "TEAM_USMC");
+        const char *iraq = strstr(t2, "TEAM_IRAQI");
+        if (usmc)
+            strncpy(s_szTeamName[INS_TEAM_TWO], "USMC", sizeof(s_szTeamName[2]) - 1);
+        else if (iraq)
+            strncpy(s_szTeamName[INS_TEAM_TWO], "Insurgents", sizeof(s_szTeamName[2]) - 1);
+    }
+
+    free(buf);
+}
+
+// ---- Player & entity virtual calls -----------------------------------------
+bool DM_AcceptInput(CBaseEntity *pEnt, const char *szInput)
+{
+    if (!pEnt || !szInput) return false;
+    variant_t val;
+    memset(&val, 0, sizeof(val));
+#ifdef _LINUX
+    typedef bool (*AcceptInputFn)(void *, const char *, CBaseEntity *, CBaseEntity *, variant_t, int);
+    void **vt = *(void ***)pEnt;
+    if (!vt) return false;
+    AcceptInputFn fn = (AcceptInputFn)vt[INSDM_VT_PLAYER_ACCEPT_INPUT];
+    return fn ? fn(pEnt, szInput, NULL, NULL, val, 0) : false;
+#else
+    typedef bool (__thiscall *AcceptInputFn)(void *, const char *, CBaseEntity *, CBaseEntity *, variant_t, int);
+    void **vt = *(void ***)pEnt;
+    if (!vt) return false;
+    AcceptInputFn fn = (AcceptInputFn)vt[INSDM_VT_PLAYER_ACCEPT_INPUT];
+    return fn ? fn(pEnt, szInput, NULL, NULL, val, 0) : false;
+#endif
+}
+
+bool DM_PlayerSpawn(CBaseEntity *pPlayer)
+{
+    if (!pPlayer) return false;
+    void **vt = *(void ***)pPlayer;
+    if (!vt) return false;
+#ifdef _LINUX
+    typedef void (*SpawnFn)(void *);
+    SpawnFn fn = (SpawnFn)vt[INSDM_VT_PLAYER_SPAWN];
+    if (!fn) return false;
+    fn(pPlayer);
+    return true;
+#else
+    typedef void (__thiscall *SpawnFn)(void *);
+    SpawnFn fn = (SpawnFn)vt[INSDM_VT_PLAYER_SPAWN];
+    if (!fn) return false;
+    fn(pPlayer);
+    return true;
+#endif
+}
+
+bool DM_PlayerTeleport(CBaseEntity *pPlayer, const Vector *pos, const QAngle *ang, const Vector *vel)
+{
+    if (!pPlayer) return false;
+    void **vt = *(void ***)pPlayer;
+    if (!vt) return false;
+#ifdef _LINUX
+    typedef void (*TeleportFn)(void *, const Vector *, const QAngle *, const Vector *);
+    TeleportFn fn = (TeleportFn)vt[INSDM_VT_PLAYER_TELEPORT];
+    if (!fn) return false;
+    fn(pPlayer, pos, ang, vel);
+    return true;
+#else
+    typedef void (__thiscall *TeleportFn)(void *, const Vector *, const QAngle *, const Vector *);
+    TeleportFn fn = (TeleportFn)vt[INSDM_VT_PLAYER_TELEPORT];
+    if (!fn) return false;
+    fn(pPlayer, pos, ang, vel);
+    return true;
+#endif
+}
+
+void DM_PlayerRemoveAllWeapons(CBaseEntity *pPlayer)
+{
+    if (!pPlayer) return;
+    void **vt = *(void ***)pPlayer;
+    if (!vt) return;
+#ifdef _LINUX
+    typedef void (*VoidFn)(void *);
+    VoidFn rmItems = (VoidFn)vt[INSDM_VT_PLAYER_REMOVE_ALL_ITEMS];
+    VoidFn rmWpns  = (VoidFn)vt[INSDM_VT_PLAYER_REMOVE_ALL_WEAPONS];
+    if (rmItems) rmItems(pPlayer);
+    if (rmWpns)  rmWpns(pPlayer);
+#else
+    typedef void (__thiscall *VoidFn)(void *);
+    VoidFn rmItems = (VoidFn)vt[INSDM_VT_PLAYER_REMOVE_ALL_ITEMS];
+    VoidFn rmWpns  = (VoidFn)vt[INSDM_VT_PLAYER_REMOVE_ALL_WEAPONS];
+    if (rmItems) rmItems(pPlayer);
+    if (rmWpns)  rmWpns(pPlayer);
+#endif
+}
+
+static void WeaponGiveClip(CBaseEntity *pWeapon, int clips)
+{
+    if (!pWeapon || clips <= 0) return;
+    void **vt = *(void ***)pWeapon;
+    if (!vt) return;
+#ifdef _LINUX
+    typedef void (*GiveFn)(void *, int);
+    GiveFn fn = (GiveFn)vt[INSDM_VT_WEAPON_GIVE_CLIP];
+    if (fn) fn(pWeapon, clips);
+#else
+    typedef void (__thiscall *GiveFn)(void *, int);
+    GiveFn fn = (GiveFn)vt[INSDM_VT_WEAPON_GIVE_CLIP];
+    if (fn) fn(pWeapon, clips);
+#endif
+}
+
+static void WeaponGiveAmmo(CBaseEntity *pWeapon, int ammo)
+{
+    if (!pWeapon || ammo <= 0) return;
+    void **vt = *(void ***)pWeapon;
+    if (!vt) return;
+#ifdef _LINUX
+    typedef void (*GiveFn)(void *, int);
+    GiveFn fn = (GiveFn)vt[INSDM_VT_WEAPON_GIVE_AMMO];
+    if (fn) fn(pWeapon, ammo);
+#else
+    typedef void (__thiscall *GiveFn)(void *, int);
+    GiveFn fn = (GiveFn)vt[INSDM_VT_WEAPON_GIVE_AMMO];
+    if (fn) fn(pWeapon, ammo);
+#endif
+}
+
+int DM_GetWeaponId(CBaseEntity *pWeapon)
+{
+    if (!pWeapon) return -1;
+    void **vt = *(void ***)pWeapon;
+    if (!vt) return -1;
+#ifdef _LINUX
+    typedef int (*GetIdFn)(void *);
+    GetIdFn fn = (GetIdFn)vt[INSDM_VT_WEAPON_GET_WEAPON_ID];
+    return fn ? fn(pWeapon) : -1;
+#else
+    typedef int (__thiscall *GetIdFn)(void *);
+    GetIdFn fn = (GetIdFn)vt[INSDM_VT_WEAPON_GET_WEAPON_ID];
+    return fn ? fn(pWeapon) : -1;
+#endif
+}
+
+CBaseEntity *DM_PlayerCreateWeapon(CBaseEntity *pPlayer, int weaponId, int clips, int ammo)
+{
+    if (!pPlayer || weaponId < 0) return NULL;
+
+#ifdef _LINUX
+    typedef CBaseEntity *(*CreateWeaponFn)(void *, int);
+    static CreateWeaponFn s_pfnCreate = NULL;
+    static bool s_searched = false;
+    if (!s_searched)
+    {
+        s_searched = true;
+        s_pfnCreate = (CreateWeaponFn)ResolveLinuxServerSymbol("_ZN10CINSPlayer12CreateWeaponEi");
+    }
+    if (s_pfnCreate)
+    {
+        CBaseEntity *wpn = s_pfnCreate(pPlayer, weaponId);
+        if (wpn)
+        {
+            if (clips > 0) WeaponGiveClip(wpn, clips);
+            if (ammo > 0)  WeaponGiveAmmo(wpn, ammo);
+        }
+        return wpn;
+    }
+    // Fallback to virtual AddWeapon(id, clips, ammo)
+    void **vt = *(void ***)pPlayer;
+    typedef int (*AddWeaponFn)(void *, int, int, int);
+    AddWeaponFn addFn = vt ? (AddWeaponFn)vt[INSDM_VT_PLAYER_ADD_WEAPON] : NULL;
+    if (addFn) addFn(pPlayer, weaponId, clips, ammo);
+    return NULL;
+#else
+    typedef CBaseEntity *(__thiscall *CreateWeaponFn)(void *, int);
+    static CreateWeaponFn s_pfnCreate = NULL;
+    static bool s_searched = false;
+    if (!s_searched)
+    {
+        s_searched = true;
+        // Verified in server.dll @ 0x1010dcd0:
+        // 53 8B 5C 24 08 56 57 53 8B F9 E8 ?? ?? ?? ?? 8B F0 83 C4 04 85 F6 74 4C 53 8B CF
+        static const unsigned char sig[] = {
+            0x53, 0x8B, 0x5C, 0x24, 0x08, 0x56, 0x57, 0x53,
+            0x8B, 0xF9, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B,
+            0xF0, 0x83, 0xC4, 0x04, 0x85, 0xF6, 0x74, 0x4C,
+            0x53, 0x8B, 0xCF
+        };
+        static const char mask[] = "xxxxxxxxxxx????xxxxxxxxxxxx";
+        s_pfnCreate = (CreateWeaponFn)DM_FindWindowsTextPattern(sig, mask, sizeof(sig));
+        if (s_pfnCreate)
+            Msg("[ins_dm] Resolved Windows CINSPlayer::CreateWeapon @ %p\n", (void *)s_pfnCreate);
+    }
+    if (s_pfnCreate)
+    {
+        CBaseEntity *wpn = s_pfnCreate(pPlayer, weaponId);
+        if (wpn)
+        {
+            if (clips > 0) WeaponGiveClip(wpn, clips);
+            if (ammo > 0)  WeaponGiveAmmo(wpn, ammo);
+        }
+        return wpn;
+    }
+    // Fallback: secondary subobject at +2644, vtable[0] = AddWeapon(id, clips, ammo)
+    void *subObj = (char *)pPlayer + INSDM_WIN_PLAYER_WEAPON_SUBOBJ_OFFSET;
+    void **subVt = *(void ***)subObj;
+    typedef bool (__thiscall *AddWeaponFn)(void *, int, int, int);
+    AddWeaponFn addFn = subVt ? (AddWeaponFn)subVt[0] : NULL;
+    if (addFn) addFn(subObj, weaponId, clips, ammo);
+    return NULL;
+#endif
+}
+
+bool DM_PlayerSwitchWeapon(CBaseEntity *pPlayer, CBaseEntity *pWeapon)
+{
+    if (!pPlayer || !pWeapon) return false;
+    void **vt = *(void ***)pPlayer;
+    if (!vt) return false;
+#ifdef _LINUX
+    typedef bool (*SwitchFn)(void *, CBaseEntity *, int);
+    SwitchFn fn = (SwitchFn)vt[INSDM_VT_PLAYER_WEAPON_SWITCH];
+    return fn ? fn(pPlayer, pWeapon, 0) : false;
+#else
+    typedef bool (__thiscall *SwitchFn)(void *, CBaseEntity *, int);
+    SwitchFn fn = (SwitchFn)vt[INSDM_VT_PLAYER_WEAPON_SWITCH];
+    return fn ? fn(pPlayer, pWeapon, 0) : false;
+#endif
+}
+
+bool DM_RefillActiveWeaponClip(int client, int maxClip)
+{
+    if (s_off_Player_ActiveWeapon < 0 || s_off_Weapon_Clip < 0 || maxClip <= 0)
+        return false;
+    CBaseEntity *pPlayer = DM_GetBaseEntity(client);
+    if (!pPlayer) return false;
+
+    unsigned int handle = *(unsigned int *)((char *)pPlayer + s_off_Player_ActiveWeapon);
+    if (handle == 0xFFFFFFFFu) return false;
+    int wpnEntIdx = (int)(handle & 0xFFFu);
+    CBaseEntity *pWpn = DM_GetBaseEntity(wpnEntIdx);
+    if (!pWpn) return false;
+
+    int *pClip = (int *)((char *)pWpn + s_off_Weapon_Clip);
+    if (*pClip < maxClip)
+        *pClip = maxClip;
+
+    // Also grant 1 spare magazine so killstreaks don't run dry
+    WeaponGiveClip(pWpn, 1);
+    return true;
+}
+
+// ---- Native Source 2006 UserMessage recipient filter & senders -------------
+class CDMRecipientFilter : public IRecipientFilter
+{
+public:
+    CDMRecipientFilter() : m_count(0), m_reliable(true) {}
+    void AddClient(int client)
+    {
+        if (m_count < INSDM_MAX_PLAYERS && DM_IsClientInGame(client) && !DM_IsClientBot(client))
+            m_clients[m_count++] = client;
+    }
+    void AddAllHumans()
+    {
+        if (!g_pGlobals) return;
+        for (int i = 1; i <= g_pGlobals->maxClients; i++)
+            AddClient(i);
+    }
+    virtual bool IsReliable() const { return m_reliable; }
+    virtual bool IsInitMessage() const { return false; }
+    virtual int  GetRecipientCount() const { return m_count; }
+    virtual int  GetRecipientIndex(int slot) const
+    {
+        return (slot >= 0 && slot < m_count) ? m_clients[slot] : -1;
+    }
+private:
+    int  m_clients[INSDM_MAX_PLAYERS];
+    int  m_count;
+    bool m_reliable;
+};
+
+void DM_ResolveUserMessages()
+{
+    // Exact registration indices verified in both server_i486.so
+    // (_Z20RegisterUserMessagesv) and client.dll (sub_101580B0).
+    s_umSayText  = 0;
+    s_umTextMsg  = 1;
+    s_umHudMsg   = 3;
+    s_umShowMenu = 4;
+    s_umHintText = 15;
+    Msg("[ins_dm] UserMessages ready: SayText=%d TextMsg=%d HudMsg=%d ShowMenu=%d HintText=%d\n",
+        s_umSayText, s_umTextMsg, s_umHudMsg, s_umShowMenu, s_umHintText);
+}
+
+static void SendTextMsgDest(int clientOrZeroForAll, int dest, const char *msg)
+{
+    if (!g_pEngine || s_umTextMsg < 0 || !msg || !msg[0]) return;
+    CDMRecipientFilter filter;
+    if (clientOrZeroForAll > 0) filter.AddClient(clientOrZeroForAll);
+    else filter.AddAllHumans();
+    if (filter.GetRecipientCount() <= 0) return;
+
+    bf_write *bf = g_pEngine->UserMessageBegin(&filter, s_umTextMsg);
+    if (!bf) return;
+    bf->WriteByte(dest);
+    bf->WriteString(msg);
+    bf->WriteString("");
+    bf->WriteString("");
+    bf->WriteString("");
+    bf->WriteString("");
+    g_pEngine->MessageEnd();
+}
+
+void DM_SendChat(int clientOrZeroForAll, const char *msg)
+{
+    SendTextMsgDest(clientOrZeroForAll, 3, msg); // HUD_PRINTTALK
+}
+
+void DM_SendCenterText(int clientOrZeroForAll, const char *msg)
+{
+    SendTextMsgDest(clientOrZeroForAll, 4, msg); // HUD_PRINTCENTER
+}
+
+void DM_SendHintText(int clientOrZeroForAll, const char *msg)
+{
+    if (!g_pEngine || s_umHintText < 0 || !msg || !msg[0]) return;
+    CDMRecipientFilter filter;
+    if (clientOrZeroForAll > 0) filter.AddClient(clientOrZeroForAll);
+    else filter.AddAllHumans();
+    if (filter.GetRecipientCount() <= 0) return;
+
+    bf_write *bf = g_pEngine->UserMessageBegin(&filter, s_umHintText);
+    if (!bf) return;
+    bf->WriteByte(-1);
+    bf->WriteString(msg);
+    g_pEngine->MessageEnd();
+}
+
+void DM_SendHudMsg(int clientOrZeroForAll, int channel,
+                   float x, float y,
+                   int r, int g, int b, int a,
+                   float fadeIn, float fadeOut, float holdTime,
+                   const char *msg)
+{
+    if (!g_pEngine || s_umHudMsg < 0 || !msg || !msg[0]) return;
+    CDMRecipientFilter filter;
+    if (clientOrZeroForAll > 0) filter.AddClient(clientOrZeroForAll);
+    else filter.AddAllHumans();
+    if (filter.GetRecipientCount() <= 0) return;
+
+    bf_write *bf = g_pEngine->UserMessageBegin(&filter, s_umHudMsg);
+    if (!bf) return;
+    bf->WriteByte(channel & 0xFF);
+    bf->WriteFloat(x);
+    bf->WriteFloat(y);
+    bf->WriteByte(r & 0xFF);
+    bf->WriteByte(g & 0xFF);
+    bf->WriteByte(b & 0xFF);
+    bf->WriteByte(a & 0xFF);
+    bf->WriteByte(255); // r2
+    bf->WriteByte(255); // g2
+    bf->WriteByte(255); // b2
+    bf->WriteByte(a & 0xFF);
+    bf->WriteByte(0);   // effect = 0 (fade)
+    bf->WriteFloat(fadeIn);
+    bf->WriteFloat(fadeOut);
+    bf->WriteFloat(holdTime);
+    bf->WriteFloat(0.0f); // fxTime
+    bf->WriteString(msg);
+    g_pEngine->MessageEnd();
+}
+
+void DM_SendShowMenu(int client, int validSlotsMask, int displayTimeSec, bool needMore, const char *text)
+{
+    if (!g_pEngine || s_umShowMenu < 0 || client <= 0 || !text) return;
+    CDMRecipientFilter filter;
+    filter.AddClient(client);
+    if (filter.GetRecipientCount() <= 0) return;
+
+    bf_write *bf = g_pEngine->UserMessageBegin(&filter, s_umShowMenu);
+    if (!bf) return;
+    bf->WriteShort(validSlotsMask);
+    bf->WriteChar(displayTimeSec);
+    bf->WriteByte(needMore ? 1 : 0);
+    bf->WriteString(text);
+    g_pEngine->MessageEnd();
+}
+
+// ---- Saved ConVar management -----------------------------------------------
+struct SavedConVar
+{
+    char name[64];
+    int  origInt;
+    bool active;
+};
+
+static SavedConVar s_savedConVars[16];
+static int         s_savedConVarCount = 0;
+
+void DM_SetSavedConVarInt(const char *name, int value)
+{
+    if (!g_pCVar || !name || !name[0]) return;
+    ConVar *cv = g_pCVar->FindVar(name);
+    if (!cv) return;
+
+    int idx = -1;
+    for (int i = 0; i < s_savedConVarCount; i++)
+    {
+        if (strcmp(s_savedConVars[i].name, name) == 0)
+        {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0 && s_savedConVarCount < 16)
+    {
+        idx = s_savedConVarCount++;
+        strncpy(s_savedConVars[idx].name, name, sizeof(s_savedConVars[idx].name) - 1);
+        s_savedConVars[idx].name[sizeof(s_savedConVars[idx].name) - 1] = 0;
+        s_savedConVars[idx].origInt = cv->GetInt();
+        s_savedConVars[idx].active = true;
+    }
+    cv->SetValue(value);
+}
+
+void DM_RestoreAllSavedConVars()
+{
+    if (!g_pCVar) return;
+    for (int i = 0; i < s_savedConVarCount; i++)
+    {
+        if (!s_savedConVars[i].active) continue;
+        ConVar *cv = g_pCVar->FindVar(s_savedConVars[i].name);
+        if (cv) cv->SetValue(s_savedConVars[i].origInt);
+        s_savedConVars[i].active = false;
+    }
+    s_savedConVarCount = 0;
+}

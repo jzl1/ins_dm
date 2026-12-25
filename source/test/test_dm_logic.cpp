@@ -1,0 +1,156 @@
+// ============================================================================
+// test_dm_logic.cpp - Native unit tests for ins_dm spawn parsing/scoring,
+//                     weapon catalog, and TDM/FFA match state logic.
+// ============================================================================
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#define TESTING_NATIVE 1
+#include "dm_offsets.h"
+#include "dm_spawns.h"
+#include "dm_loadout.h"
+#include "dm_match.h"
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+    if (cond) { g_pass++; } \
+    else { g_fail++; printf("FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); } \
+} while (0)
+
+static void TestConfigSpawns()
+{
+    const char *cfg =
+        "# comment\n"
+        "// another comment\n"
+        "spawn 100.5 -200.0 64.0 90.0\n"
+        "spawn 300 400 72\n"
+        "500 600 80 180\n";
+    DMSpawnPoint pts[16];
+    int n = DM_ParseConfigSpawnsFromText(cfg, pts, 16);
+    CHECK(n == 3, "parsed 3 custom config spawns");
+    CHECK(fabs(pts[0].x - 100.5f) < 0.01f && pts[0].hasYaw && fabs(pts[0].yaw - 90.0f) < 0.01f, "spawn 0 coords+yaw");
+    CHECK(fabs(pts[1].z - 72.0f) < 0.01f && !pts[1].hasYaw, "spawn 1 no-yaw flag");
+    CHECK(pts[2].source == DMSPAWN_CONFIG && fabs(pts[2].yaw - 180.0f) < 0.01f, "spawn 2 raw format");
+}
+
+static void TestRealNavParsing()
+{
+    const char *paths[] = {
+        "F:/claude/navmesh/ins_baghdad.nav",
+        "F:/claude/navmesh/ins_sinjar.nav",
+        "F:/claude/navmesh/ins_haditha.nav"
+    };
+    int tested = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        FILE *fp = fopen(paths[i], "rb");
+        if (!fp) continue;
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+        size_t got = fread(buf, 1, (size_t)sz, fp);
+        fclose(fp);
+
+        DMSpawnPoint pts[INSDM_MAX_SPAWNS];
+        int n = DM_ParseNavSpawnsFromBuffer(buf, got, pts, INSDM_MAX_SPAWNS, 160.0f);
+        free(buf);
+        printf("  [nav] %s -> %d spawns\n", paths[i], n);
+        CHECK(n >= 30, "real .nav yields >= 30 spaced spawns");
+        CHECK(pts[0].source == DMSPAWN_NAV, "nav spawn source tag");
+        tested++;
+    }
+    CHECK(tested > 0, "at least one real .nav file tested");
+}
+
+static void TestSpawnScoring()
+{
+    DMSpawnPoint safeIdeal = { 950.0f, 0.0f, 0.0f, 0.0f, false, DMSPAWN_NAV, -999.0f };
+    DMSpawnPoint exposed   = { 950.0f, 0.0f, 0.0f, 0.0f, false, DMSPAWN_NAV, -999.0f };
+    DMSpawnPoint tooClose  = { 150.0f, 0.0f, 0.0f, 0.0f, false, DMSPAWN_NAV, -999.0f };
+    DMSpawnPoint recent    = { 950.0f, 0.0f, 0.0f, 0.0f, false, DMSPAWN_NAV, 99.5f };
+
+    DMEnemySample eNoLos  = { 0.0f, 0.0f, 0.0f, false };
+    DMEnemySample eHasLos = { 0.0f, 0.0f, 0.0f, true };
+
+    float sSafe    = DM_ScoreSpawnPoint(safeIdeal, &eNoLos,  1, 100.0f, 400.0f, 950.0f);
+    float sExposed = DM_ScoreSpawnPoint(exposed,   &eHasLos, 1, 100.0f, 400.0f, 950.0f);
+    float sClose   = DM_ScoreSpawnPoint(tooClose,  &eNoLos,  1, 100.0f, 400.0f, 950.0f);
+    float sRecent  = DM_ScoreSpawnPoint(recent,    &eNoLos,  1, 100.0f, 400.0f, 950.0f);
+
+    CHECK(sSafe > sExposed + 10000.0f, "hidden spawn strongly beats LOS-exposed spawn");
+    CHECK(sSafe > sClose + 3000.0f,    "ideal-dist spawn strongly beats too-close spawn");
+    CHECK(sSafe > sRecent + 1000.0f,   "fresh spawn beats recently used spawn");
+}
+
+static void TestWeaponCatalog()
+{
+    const DMWeaponDef *ak = DM_FindWeaponByName("weapon_ak47");
+    CHECK(ak && ak->id == 14 && ak->clipSize == 30, "weapon_ak47 lookup");
+    const DMWeaponDef *m4 = DM_FindWeaponByName("M4");
+    CHECK(m4 && m4->id == 4 && m4->slot == DMWPN_PRIMARY, "case-insensitive m4 lookup");
+    const DMWeaponDef *pistol = DM_FindWeaponByName("1911");
+    CHECK(pistol && pistol->id == 7 && pistol->slot == DMWPN_SECONDARY, "1911 sidearm lookup");
+
+    const DMWeaponDef *listNoExp[32];
+    const DMWeaponDef *listWithExp[32];
+    int nNoExp = DM_CollectAllowedWeapons(DMWPN_PRIMARY, false, listNoExp, 32);
+    int nWithExp = DM_CollectAllowedWeapons(DMWPN_PRIMARY, true, listWithExp, 32);
+    CHECK(nNoExp == 14, "14 non-explosive primaries");
+    CHECK(nWithExp == 16, "16 primaries when explosives enabled (m16m203 + rpg7)");
+}
+
+static void TestTDMAndFFAMatchLogic()
+{
+    // TDM: Team 1 vs Team 2
+    DMMatchState tdm;
+    DM_MatchStateInit(tdm, DM_MODE_TDM, 10.0f, 0.0f);
+    CHECK(tdm.phase == DM_PHASE_LIVE, "TDM immediate live start when warmup=0");
+    DM_MatchStateRecordKill(tdm, 1, 2, INS_TEAM_ONE, INS_TEAM_TWO);
+    DM_MatchStateRecordKill(tdm, 1, 3, INS_TEAM_ONE, INS_TEAM_TWO);
+    CHECK(tdm.teamScore[INS_TEAM_ONE] == 2 && tdm.kills[1] == 2 && tdm.deaths[2] == 1, "TDM kill scoring");
+    // Friendly fire TK deducts team score
+    DM_MatchStateRecordKill(tdm, 1, 4, INS_TEAM_ONE, INS_TEAM_ONE);
+    CHECK(tdm.teamScore[INS_TEAM_ONE] == 1, "TDM TK deducts team score");
+    // Hit limit 2
+    DM_MatchStateRecordKill(tdm, 1, 2, INS_TEAM_ONE, INS_TEAM_TWO);
+    int win = DM_MatchStateEvaluateWin(tdm, 16, 2, 30, 20.0f, 900.0f);
+    CHECK(win == 1 && tdm.phase == DM_PHASE_ENDED && tdm.winnerId == INS_TEAM_ONE, "TDM Team 1 wins at scorelimit");
+
+    // FFA: same-team kills count as valid kills!
+    DMMatchState ffa;
+    DM_MatchStateInit(ffa, DM_MODE_FFA, 50.0f, 0.0f);
+    DM_MatchStateRecordKill(ffa, 2, 3, INS_TEAM_ONE, INS_TEAM_ONE); // same underlying team!
+    DM_MatchStateRecordKill(ffa, 2, 4, INS_TEAM_ONE, INS_TEAM_TWO);
+    DM_MatchStateRecordKill(ffa, 3, 2, INS_TEAM_ONE, INS_TEAM_ONE);
+    DM_MatchStateRecordKill(ffa, 3, 4, INS_TEAM_ONE, INS_TEAM_TWO);
+    // Suicide does not increment kills
+    DM_MatchStateRecordKill(ffa, 3, 3, INS_TEAM_ONE, INS_TEAM_ONE);
+    CHECK(ffa.kills[2] == 2 && ffa.deaths[2] == 1, "FFA player 2 stats");
+    CHECK(ffa.kills[3] == 2 && ffa.deaths[3] == 2, "FFA player 3 stats (suicide ignored for kills)");
+
+    // Top players tie-break: player 2 (2K/1D) beats player 3 (2K/2D)
+    DMScoreEntry top[3];
+    int nTop = DM_MatchStateGetTopPlayers(ffa, 16, NULL, top, 3);
+    CHECK(nTop == 3 && top[0].client == 2 && top[1].client == 3, "FFA top-3 sorts kills desc, deaths asc");
+
+    // Timelimit win picks player 2 on tie-breaker
+    int twin = DM_MatchStateEvaluateWin(ffa, 16, 75, 10, 960.0f, 900.0f);
+    CHECK(twin == 2 && ffa.winnerId == 2, "FFA timelimit tie-breaker picks fewer deaths");
+}
+
+int main()
+{
+    printf("Running ins_dm native unit tests...\n");
+    TestConfigSpawns();
+    TestRealNavParsing();
+    TestSpawnScoring();
+    TestWeaponCatalog();
+    TestTDMAndFFAMatchLogic();
+    printf("Result: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}

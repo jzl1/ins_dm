@@ -1,0 +1,419 @@
+// ============================================================================
+// dm_hooks.cpp - Vtable hooks for CINSRules & CINSPlayer + respawn scheduler.
+// ============================================================================
+#include <stdio.h>
+#include <string.h>
+
+#include "tier0/dbg.h"
+#include "eiface.h"
+#include "edict.h"
+#include "iserverunknown.h"
+
+#include "dm_offsets.h"
+#include "dm_engine.h"
+#include "dm_hooks.h"
+#include "cfgvar.h"
+
+extern CfgVar insdm_mode;
+extern CfgVar insdm_respawn_delay;
+extern CfgVar insdm_debug;
+
+// ---- Per-client spawn protection & respawn state ---------------------------
+static float s_flSpawnProtUntil[INSDM_MAX_PLAYERS + 1];
+static float s_flRespawnAt[INSDM_MAX_PLAYERS + 1];
+static float s_flWaveFallbackAt[INSDM_MAX_PLAYERS + 1];
+static bool  s_bBarriersCleared = false;
+
+// ---- Vtable hook state -----------------------------------------------------
+static void **s_pHookedRulesVtable = NULL;
+static void **s_pHookedPlayerVtable = NULL;
+
+#ifdef _LINUX
+typedef bool (*FPlayerCanTakeDamageFn)(void *pThis, void *pPlayer, void *pAttacker);
+typedef int  (*PlayerRelationshipFn)(void *pThis, void *pPlayer, void *pTarget);
+typedef bool (*ObjCaptureAllowedFn)(void *pThis, const void *pObj, int team);
+typedef void (*NoteWeaponFiredFn)(void *pThis);
+#else
+typedef bool (__thiscall *FPlayerCanTakeDamageFn)(void *pThis, void *pPlayer, void *pAttacker);
+typedef int  (__thiscall *PlayerRelationshipFn)(void *pThis, void *pPlayer, void *pTarget);
+typedef bool (__thiscall *ObjCaptureAllowedFn)(void *pThis, const void *pObj, int team);
+typedef void (__thiscall *NoteWeaponFiredFn)(void *pThis);
+#endif
+
+static FPlayerCanTakeDamageFn s_OrigCanTakeDamage = NULL;
+static PlayerRelationshipFn   s_OrigPlayerRelationship = NULL;
+static ObjCaptureAllowedFn    s_OrigObjCaptureAllowed = NULL;
+static NoteWeaponFiredFn      s_OrigNoteWeaponFired = NULL;
+
+// ---- Hook implementations --------------------------------------------------
+#ifdef _LINUX
+static bool Hook_FPlayerCanTakeDamage(void *pThis, void *pPlayer, void *pAttacker)
+#else
+static bool __fastcall Hook_FPlayerCanTakeDamage(void *pThis, void *edx, void *pPlayer, void *pAttacker)
+#endif
+{
+#ifndef _LINUX
+    (void)edx;
+#endif
+    int mode = insdm_mode.GetInt();
+    if (mode != DM_MODE_OFF && pPlayer)
+    {
+        int victimIdx = DM_EntIndexOfBaseEntity((CBaseEntity *)pPlayer);
+        if (victimIdx > 0 && victimIdx <= INSDM_MAX_PLAYERS && DM_IsSpawnProtected(victimIdx))
+            return false;
+
+        if (mode == DM_MODE_FFA)
+            return true;
+    }
+    return s_OrigCanTakeDamage ? s_OrigCanTakeDamage(pThis, pPlayer, pAttacker) : true;
+}
+
+#ifdef _LINUX
+static int Hook_PlayerRelationship(void *pThis, void *pPlayer, void *pTarget)
+#else
+static int __fastcall Hook_PlayerRelationship(void *pThis, void *edx, void *pPlayer, void *pTarget)
+#endif
+{
+#ifndef _LINUX
+    (void)edx;
+#endif
+    if (insdm_mode.GetInt() == DM_MODE_FFA)
+    {
+        // Returning INS_REL_NOTTEAMMATE (1) tells CINSRules::FPlayerCanTakeDamage,
+        // PlayerAdjustDamage, and PlayerKilled that every other player is an enemy:
+        // full damage, normal kill type, zero TK penalties/kicks/punishments.
+        if (pPlayer && pTarget && pPlayer != pTarget)
+            return INS_REL_NOTTEAMMATE;
+    }
+    return s_OrigPlayerRelationship ? s_OrigPlayerRelationship(pThis, pPlayer, pTarget) : INS_REL_NOTTEAMMATE;
+}
+
+#ifdef _LINUX
+static bool Hook_ObjCaptureAllowed(void *pThis, const void *pObj, int team)
+#else
+static bool __fastcall Hook_ObjCaptureAllowed(void *pThis, void *edx, const void *pObj, int team)
+#endif
+{
+#ifndef _LINUX
+    (void)edx;
+#endif
+    if (insdm_mode.GetInt() != DM_MODE_OFF)
+        return false;
+    return s_OrigObjCaptureAllowed ? s_OrigObjCaptureAllowed(pThis, pObj, team) : false;
+}
+
+#ifdef _LINUX
+static void Hook_NoteWeaponFired(void *pThis)
+#else
+static void __fastcall Hook_NoteWeaponFired(void *pThis, void *edx)
+#endif
+{
+#ifndef _LINUX
+    (void)edx;
+#endif
+    if (insdm_mode.GetInt() != DM_MODE_OFF && pThis)
+    {
+        int idx = DM_EntIndexOfBaseEntity((CBaseEntity *)pThis);
+        if (idx > 0 && idx <= INSDM_MAX_PLAYERS)
+            DM_BreakSpawnProtection(idx);
+    }
+    if (s_OrigNoteWeaponFired)
+        s_OrigNoteWeaponFired(pThis);
+}
+
+static bool PatchVtableSlot(void **vt, int slot, void *hookFn, void **origOut)
+{
+    if (!vt || slot < 0 || !hookFn) return false;
+    if (vt[slot] == hookFn) return true;
+    unsigned long oldProt = 0;
+    if (!DM_MakeWritable(&vt[slot], sizeof(void *), &oldProt))
+        return false;
+    if (origOut) *origOut = vt[slot];
+    vt[slot] = hookFn;
+    DM_RestoreProtection(&vt[slot], sizeof(void *), oldProt, false);
+    return true;
+}
+
+static void RestoreVtableSlot(void **vt, int slot, void *hookFn, void *origFn)
+{
+    if (!vt || slot < 0 || !origFn) return;
+    if (vt[slot] != hookFn) return;
+    unsigned long oldProt = 0;
+    if (!DM_MakeWritable(&vt[slot], sizeof(void *), &oldProt))
+        return;
+    vt[slot] = origFn;
+    DM_RestoreProtection(&vt[slot], sizeof(void *), oldProt, false);
+}
+
+void DM_HooksInstallIfReady()
+{
+    void *rules = DM_GetGameRules();
+    if (!rules) return;
+    void **vt = *(void ***)rules;
+    if (!vt) return;
+
+    if (vt == s_pHookedRulesVtable)
+        return;
+
+    // If map changed to a different CINSRules subclass (e.g. Battle -> Push),
+    // restore the previous vtable first before hooking the new subclass vtable.
+    if (s_pHookedRulesVtable)
+    {
+        RestoreVtableSlot(s_pHookedRulesVtable, INSDM_VT_RULES_FPLAYER_CAN_TAKE_DAMAGE, (void *)Hook_FPlayerCanTakeDamage, (void *)s_OrigCanTakeDamage);
+        RestoreVtableSlot(s_pHookedRulesVtable, INSDM_VT_RULES_PLAYER_RELATIONSHIP, (void *)Hook_PlayerRelationship, (void *)s_OrigPlayerRelationship);
+        RestoreVtableSlot(s_pHookedRulesVtable, INSDM_VT_RULES_OBJ_CAPTURE_ALLOWED, (void *)Hook_ObjCaptureAllowed, (void *)s_OrigObjCaptureAllowed);
+        s_pHookedRulesVtable = NULL;
+        s_OrigCanTakeDamage = NULL;
+        s_OrigPlayerRelationship = NULL;
+        s_OrigObjCaptureAllowed = NULL;
+    }
+
+    bool ok1 = PatchVtableSlot(vt, INSDM_VT_RULES_FPLAYER_CAN_TAKE_DAMAGE, (void *)Hook_FPlayerCanTakeDamage, (void **)&s_OrigCanTakeDamage);
+    bool ok2 = PatchVtableSlot(vt, INSDM_VT_RULES_PLAYER_RELATIONSHIP, (void *)Hook_PlayerRelationship, (void **)&s_OrigPlayerRelationship);
+    bool ok3 = PatchVtableSlot(vt, INSDM_VT_RULES_OBJ_CAPTURE_ALLOWED, (void *)Hook_ObjCaptureAllowed, (void **)&s_OrigObjCaptureAllowed);
+
+    if (ok1 && ok2 && ok3)
+    {
+        s_pHookedRulesVtable = vt;
+        Msg("[ins_dm] Installed CINSRules vtable hooks @ %p (dmg=%d rel=%d obj=%d)\n",
+            (void *)vt,
+            INSDM_VT_RULES_FPLAYER_CAN_TAKE_DAMAGE,
+            INSDM_VT_RULES_PLAYER_RELATIONSHIP,
+            INSDM_VT_RULES_OBJ_CAPTURE_ALLOWED);
+    }
+    else
+    {
+        Msg("[ins_dm] WARNING: partial CINSRules vtable hook failure (%d/%d/%d)\n", ok1, ok2, ok3);
+    }
+}
+
+void DM_HooksTryInstallPlayerVtable(CBaseEntity *pPlayer)
+{
+    if (!pPlayer) return;
+    void **vt = *(void ***)pPlayer;
+    if (!vt || vt == s_pHookedPlayerVtable) return;
+
+    if (PatchVtableSlot(vt, INSDM_VT_PLAYER_NOTE_WEAPON_FIRED, (void *)Hook_NoteWeaponFired, (void **)&s_OrigNoteWeaponFired))
+    {
+        s_pHookedPlayerVtable = vt;
+        Msg("[ins_dm] Installed CINSPlayer::NoteWeaponFired vtable hook @ %p (slot %d)\n",
+            (void *)vt, INSDM_VT_PLAYER_NOTE_WEAPON_FIRED);
+    }
+}
+
+void DM_HooksUninstallAll()
+{
+    if (s_pHookedRulesVtable)
+    {
+        RestoreVtableSlot(s_pHookedRulesVtable, INSDM_VT_RULES_FPLAYER_CAN_TAKE_DAMAGE, (void *)Hook_FPlayerCanTakeDamage, (void *)s_OrigCanTakeDamage);
+        RestoreVtableSlot(s_pHookedRulesVtable, INSDM_VT_RULES_PLAYER_RELATIONSHIP, (void *)Hook_PlayerRelationship, (void *)s_OrigPlayerRelationship);
+        RestoreVtableSlot(s_pHookedRulesVtable, INSDM_VT_RULES_OBJ_CAPTURE_ALLOWED, (void *)Hook_ObjCaptureAllowed, (void *)s_OrigObjCaptureAllowed);
+        s_pHookedRulesVtable = NULL;
+    }
+    if (s_pHookedPlayerVtable)
+    {
+        RestoreVtableSlot(s_pHookedPlayerVtable, INSDM_VT_PLAYER_NOTE_WEAPON_FIRED, (void *)Hook_NoteWeaponFired, (void *)s_OrigNoteWeaponFired);
+        s_pHookedPlayerVtable = NULL;
+    }
+    s_OrigCanTakeDamage = NULL;
+    s_OrigPlayerRelationship = NULL;
+    s_OrigObjCaptureAllowed = NULL;
+    s_OrigNoteWeaponFired = NULL;
+    DM_RestoreAllSavedConVars();
+}
+
+void DM_HooksOnLevelInit()
+{
+    s_bBarriersCleared = false;
+    DM_ClearAllSpawnProtection();
+    DM_ClearAllRespawns();
+}
+
+// ---- Mode ConVars & map barriers -------------------------------------------
+void DM_ApplyModeConVars(int mode)
+{
+    if (mode == DM_MODE_OFF)
+    {
+        DM_RestoreAllSavedConVars();
+        return;
+    }
+
+    DM_SetSavedConVarInt("ins_objdisable", 1);
+    DM_SetSavedConVarInt("ins_forcesquadopen", 1);
+    DM_SetSavedConVarInt("ins_locksquads", 0);
+    DM_SetSavedConVarInt("mp_tkremove", 0);
+    DM_SetSavedConVarInt("mp_tkpunish", 0);
+    DM_SetSavedConVarInt("ins_spawnprotection", 0);
+    DM_SetSavedConVarInt("mp_friendlyfire", (mode == DM_MODE_FFA) ? 1 : 0);
+}
+
+void DM_DisableMapBarriers()
+{
+    if (s_bBarriersCleared || !g_pEngine) return;
+
+    int killed = 0;
+    int maxEnts = g_pEngine->GetEntityCount();
+    for (int i = 1; i < maxEnts; i++)
+    {
+        edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
+        if (!ed || ed->IsFree()) continue;
+        const char *cn = ed->GetClassName();
+        if (!cn) continue;
+
+        // Kill spawn-protection pushback walls & cache sabotage triggers so DM
+        // players can spawn and move anywhere across the entire map.
+        if (strcmp(cn, "ins_spawnprotection") == 0 ||
+            strcmp(cn, "ins_minefield") == 0)
+        {
+            IServerUnknown *unk = ed->GetUnknown();
+            CBaseEntity *ent = unk ? unk->GetBaseEntity() : NULL;
+            if (ent && DM_AcceptInput(ent, "Kill"))
+                killed++;
+        }
+    }
+    if (killed > 0)
+        Msg("[ins_dm] Removed %d map spawnprotection/minefield barriers\n", killed);
+    s_bBarriersCleared = true;
+}
+
+void DM_KeepRoundAlive()
+{
+    // 1. Keep team reinforcement counts topped up so CheckDeathRoundWin never ends the round
+    DM_KeepTeamReinforcementsFull();
+
+    // 2. Keep CRunningMode round timer from expiring & resetting the map mid-match
+    void *rmode = DM_GetRunningMode();
+    if (rmode && g_pGlobals)
+    {
+        *(unsigned char *)((char *)rmode + INSDM_RMODE_OBJ_ENABLED_OFFSET) = 0;
+        *(int *)((char *)rmode + INSDM_RMODE_TIMER_TYPE_OFFSET) = 0;
+        *(float *)((char *)rmode + INSDM_RMODE_ROUND_START_OFFSET) = g_pGlobals->curtime;
+    }
+}
+
+// ---- Spawn protection ------------------------------------------------------
+void DM_GrantSpawnProtection(int client, float durationSec)
+{
+    if (client < 1 || client > INSDM_MAX_PLAYERS || !g_pGlobals) return;
+    if (durationSec <= 0.0f)
+    {
+        s_flSpawnProtUntil[client] = 0.0f;
+        return;
+    }
+    s_flSpawnProtUntil[client] = g_pGlobals->curtime + durationSec;
+}
+
+void DM_BreakSpawnProtection(int client)
+{
+    if (client < 1 || client > INSDM_MAX_PLAYERS) return;
+    if (s_flSpawnProtUntil[client] > 0.0f)
+    {
+        s_flSpawnProtUntil[client] = 0.0f;
+        if (insdm_debug.GetBool())
+            Msg("[ins_dm] Spawn protection cleared early on fire for client %d\n", client);
+    }
+}
+
+bool DM_IsSpawnProtected(int client)
+{
+    if (client < 1 || client > INSDM_MAX_PLAYERS || !g_pGlobals) return false;
+    if (s_flSpawnProtUntil[client] <= 0.0f) return false;
+    if (g_pGlobals->curtime >= s_flSpawnProtUntil[client])
+    {
+        s_flSpawnProtUntil[client] = 0.0f;
+        return false;
+    }
+    return true;
+}
+
+void DM_ClearAllSpawnProtection()
+{
+    memset(s_flSpawnProtUntil, 0, sizeof(s_flSpawnProtUntil));
+}
+
+// ---- Per-player respawn queue ----------------------------------------------
+void DM_SchedulePlayerRespawn(int client, float delaySec)
+{
+    if (client < 1 || client > INSDM_MAX_PLAYERS || !g_pGlobals) return;
+    if (delaySec < 0.1f) delaySec = 0.1f;
+    s_flRespawnAt[client] = g_pGlobals->curtime + delaySec;
+    s_flWaveFallbackAt[client] = 0.0f;
+}
+
+void DM_CancelPlayerRespawn(int client)
+{
+    if (client < 1 || client > INSDM_MAX_PLAYERS) return;
+    s_flRespawnAt[client] = 0.0f;
+    s_flWaveFallbackAt[client] = 0.0f;
+}
+
+void DM_ClearAllRespawns()
+{
+    memset(s_flRespawnAt, 0, sizeof(s_flRespawnAt));
+    memset(s_flWaveFallbackAt, 0, sizeof(s_flWaveFallbackAt));
+}
+
+void DM_TickRespawns(bool allowRespawns)
+{
+    if (!allowRespawns || !g_pGlobals) return;
+    float now = g_pGlobals->curtime;
+
+    for (int i = 1; i <= g_pGlobals->maxClients && i <= INSDM_MAX_PLAYERS; i++)
+    {
+        if (!DM_IsClientInGame(i))
+        {
+            s_flRespawnAt[i] = 0.0f;
+            s_flWaveFallbackAt[i] = 0.0f;
+            continue;
+        }
+
+        int team = DM_GetPlayerTeam(i);
+        if (team != INS_TEAM_ONE && team != INS_TEAM_TWO)
+        {
+            s_flRespawnAt[i] = 0.0f;
+            s_flWaveFallbackAt[i] = 0.0f;
+            continue;
+        }
+
+        if (DM_IsPlayerAlive(i))
+        {
+            s_flRespawnAt[i] = 0.0f;
+            s_flWaveFallbackAt[i] = 0.0f;
+            continue;
+        }
+
+        // If player is dead on a play team with a squad slot and no timer yet
+        // (e.g. just joined mid-match), schedule them to respawn.
+        if (s_flRespawnAt[i] <= 0.0f && s_flWaveFallbackAt[i] <= 0.0f)
+        {
+            if (DM_PlayerHasSquadSlot(i))
+            {
+                float d = insdm_respawn_delay.GetFloat();
+                if (d < 0.25f) d = 0.25f;
+                s_flRespawnAt[i] = now + d;
+            }
+            continue;
+        }
+
+        // Primary path: individual CINSPlayer::Spawn()
+        if (s_flRespawnAt[i] > 0.0f && now >= s_flRespawnAt[i])
+        {
+            s_flRespawnAt[i] = 0.0f;
+            CBaseEntity *pPlayer = DM_GetBaseEntity(i);
+            if (pPlayer)
+            {
+                DM_PlayerSpawn(pPlayer);
+                if (!DM_IsPlayerAlive(i))
+                {
+                    // Arm wave fallback 0.35s later if Spawn() yielded dead state
+                    s_flWaveFallbackAt[i] = now + 0.35f;
+                }
+            }
+        }
+        else if (s_flWaveFallbackAt[i] > 0.0f && now >= s_flWaveFallbackAt[i])
+        {
+            s_flWaveFallbackAt[i] = 0.0f;
+            DM_ForceTeamReinforcementWave(team);
+        }
+    }
+}

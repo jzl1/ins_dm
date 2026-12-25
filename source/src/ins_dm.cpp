@@ -1,0 +1,630 @@
+// ============================================================================
+// ins_dm.cpp - Standalone Valve Server Plugin (VSP) implementing Team
+//              Deathmatch (TDM) and Free-for-All (FFA) for
+//              Insurgency: Modern Infantry Combat (Source 2006 / Episode 1).
+//
+// Zero MetaMod / SourceMod dependency. Uses the single `ins_dm` ConCommand +
+// CfgVar pattern so it never triggers Source 2006's ConVar autocomplete crash.
+// ============================================================================
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "tier0/dbg.h"
+#include "interface.h"
+#include "engine/iserverplugin.h"
+#include "eiface.h"
+#include "edict.h"
+#include "dlls/iplayerinfo.h"
+#include "engine/IEngineTrace.h"
+#include "igameevents.h"
+#include "convar.h"
+#include "icvar.h"
+#include "tier1.h"
+
+#include "cfgvar.h"
+#include "dm_offsets.h"
+#include "dm_engine.h"
+#include "dm_hooks.h"
+#include "dm_spawns.h"
+#include "dm_loadout.h"
+#include "dm_match.h"
+
+// ---- Engine interfaces -----------------------------------------------------
+IVEngineServer       *g_pEngine = NULL;
+IPlayerInfoManager   *g_pPlayerInfoManager = NULL;
+IEngineTrace         *g_pEngineTrace = NULL;
+IGameEventManager2   *g_pGameEventManager = NULL;
+ICvar                *g_pCVar = NULL;
+CGlobalVars          *g_pGlobals = NULL;
+IServerPluginHelpers *g_pHelpers = NULL;
+
+// ---- CfgVars (all managed via single `ins_dm` command, never registered
+//      as separate engine ConVars) -------------------------------------------
+CfgVar insdm_mode("mode", "1", "Deathmatch mode: 0=off, 1=TDM, 2=FFA");
+CfgVar insdm_respawn_delay("respawn_delay", "2.5", "Individual respawn delay in seconds");
+CfgVar insdm_spawn_protection("spawn_protection", "1.5", "Spawn protection duration in seconds (broken on fire)");
+CfgVar insdm_spawn_min_dist("spawn_min_dist", "400", "Minimum preferred distance from enemies when spawning");
+CfgVar insdm_spawn_ideal_dist("spawn_ideal_dist", "950", "Ideal engagement distance from nearest enemy when spawning");
+CfgVar insdm_scorelimit_tdm("scorelimit_tdm", "75", "Team kills required to win TDM (0=disabled)");
+CfgVar insdm_scorelimit_ffa("scorelimit_ffa", "30", "Individual kills required to win FFA (0=disabled)");
+CfgVar insdm_timelimit("timelimit", "15", "Match time limit in minutes (0=disabled)");
+CfgVar insdm_warmup_time("warmup_time", "0", "Warmup duration in seconds before live scoring (0=immediate)");
+CfgVar insdm_intermission_time("intermission_time", "8", "End-of-match summary delay before map change (seconds)");
+CfgVar insdm_allow_explosives("allow_explosives", "0", "Allow M203/RPG-7/grenades in DM loadouts (1=on, 0=off)");
+CfgVar insdm_refill_on_kill("refill_on_kill", "1", "Refill active weapon magazine and grant 1 mag on kill (1=on, 0=off)");
+CfgVar insdm_auto_slot("auto_slot", "1", "Auto-assign unassigned human joiners into a team & squad slot (1=on, 0=off)");
+CfgVar insdm_auto_slot_delay("auto_slot_delay", "3.0", "Seconds before auto-slotting an unassigned joiner");
+CfgVar insdm_instant_weapon_swap("instant_weapon_swap", "1", "Allow immediate weapon swap when choosing from !guns (0=next spawn or while protected)");
+CfgVar insdm_hud_scoreboard("hud_scoreboard", "1", "Show compact persistent HudMsg scoreboard (1=on, 0=off)");
+CfgVar insdm_cleanup_weapons("cleanup_weapons", "1", "Remove unowned dropped weapons periodically (1=on, 0=off)");
+CfgVar insdm_cleanup_ragdolls("cleanup_ragdolls", "1", "Remove server ragdolls periodically (1=on, 0=off)");
+CfgVar insdm_cleanup_interval("cleanup_interval", "8.0", "Battlefield cleanup interval in seconds");
+CfgVar insdm_debug("debug", "0", "Verbose debug logging to server console (1=on, 0=off)");
+
+static char s_szCurrentMap[64] = {0};
+static int  s_nAppliedMode = -1;
+static bool s_bSpawnLoadPending = false;
+static float s_flLevelStartTime = 0.0f;
+
+// Deferred spawn relocation/equip queue: player_spawn fires right before the
+// engine finishes post-spawn initialization, so applying loadout + teleporting
+// on the very next GameFrame guarantees clean weapon switches & collision.
+static bool s_bPendingSpawnSetup[INSDM_MAX_PLAYERS + 1];
+
+// ---- Config file loader (reads `cfg/ins_dm.cfg` & per-map cfg) -------------
+static void ExecuteCfgFile(const char *relPath)
+{
+    char gamedir[512];
+    DM_GetGameDir(gamedir, sizeof(gamedir));
+    if (!gamedir[0] || !relPath || !relPath[0]) return;
+
+    char fullPath[640];
+    _snprintf(fullPath, sizeof(fullPath), "%s/%s", gamedir, relPath);
+    fullPath[sizeof(fullPath) - 1] = 0;
+
+    FILE *fp = fopen(fullPath, "rb");
+    if (!fp) return;
+
+    char line[256];
+    int applied = 0;
+    while (fgets(line, sizeof(line), fp))
+    {
+        char *s = line;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (!*s || s[0] == '#' || (s[0] == '/' && s[1] == '/')) continue;
+
+        // Strip trailing comments/newline
+        for (char *c = s; *c; c++)
+        {
+            if (*c == '\r' || *c == '\n' || (*c == '/' && c[1] == '/'))
+            {
+                *c = 0;
+                break;
+            }
+        }
+
+        // Accept either `ins_dm set <key> <val>` or `set <key> <val>` or `<key> <val>`
+        char tok1[64] = {0}, tok2[64] = {0}, tok3[64] = {0}, tok4[128] = {0};
+        int n = sscanf(s, "%63s %63s %63s %127[^\n]", tok1, tok2, tok3, tok4);
+        const char *key = NULL;
+        const char *val = NULL;
+        if (n >= 4 && _stricmp(tok1, "ins_dm") == 0 && _stricmp(tok2, "set") == 0)
+        {
+            key = tok3; val = tok4;
+        }
+        else if (n >= 3 && _stricmp(tok1, "set") == 0)
+        {
+            key = tok2; val = tok3;
+        }
+        else if (n >= 2)
+        {
+            key = tok1; val = tok2;
+        }
+
+        if (key && val)
+        {
+            // Trim quotes/spaces from val
+            while (*val == ' ' || *val == '\t' || *val == '"') val++;
+            char cleanVal[128];
+            strncpy(cleanVal, val, sizeof(cleanVal) - 1);
+            cleanVal[sizeof(cleanVal) - 1] = 0;
+            size_t len = strlen(cleanVal);
+            while (len > 0 && (cleanVal[len - 1] == ' ' || cleanVal[len - 1] == '\t' || cleanVal[len - 1] == '"'))
+                cleanVal[--len] = 0;
+
+            CfgVar *v = CfgFind(key);
+            if (v)
+            {
+                v->SetValue(cleanVal);
+                applied++;
+            }
+        }
+    }
+    fclose(fp);
+    if (applied > 0)
+        Msg("[ins_dm] Loaded %d settings from %s\n", applied, relPath);
+}
+
+static void SyncModeTransition(bool announce)
+{
+    int mode = insdm_mode.GetInt();
+    if (mode < DM_MODE_OFF || mode > DM_MODE_FFA)
+        mode = DM_MODE_OFF;
+
+    if (mode == s_nAppliedMode)
+        return;
+
+    s_nAppliedMode = mode;
+    DM_ApplyModeConVars(mode);
+    DM_ClearAllSpawnProtection();
+    DM_ClearAllRespawns();
+    DM_MatchReset(mode, announce);
+
+    if (mode != DM_MODE_OFF)
+    {
+        DM_HooksInstallIfReady();
+        DM_DisableMapBarriers();
+        if (DM_SpawnsCount() == 0 && s_szCurrentMap[0])
+            DM_SpawnsLoadForMap(s_szCurrentMap);
+    }
+
+    Msg("[ins_dm] Mode switched to %s (%d)\n",
+        mode == DM_MODE_TDM ? "TDM" : (mode == DM_MODE_FFA ? "FFA" : "OFF"),
+        mode);
+}
+
+// ---- Single `ins_dm` console command ---------------------------------------
+static void InsDM_ConCommand()
+{
+    if (!g_pEngine) return;
+    int argc = g_pEngine->Cmd_Argc();
+    if (argc < 2)
+    {
+        Msg("ins_dm %s — Team Deathmatch & Free-for-All plugin\n"
+            "Usage:\n"
+            "  ins_dm set <key> <val>                 Set a tunable (e.g. ins_dm set mode 1|2|0)\n"
+            "  ins_dm get <key>                       Query a tunable\n"
+            "  ins_dm list                            List all tunables\n"
+            "  ins_dm status                          Show live match & spawn status\n"
+            "  ins_dm restart                         Reset scores and restart match\n"
+            "  ins_dm loadout <userid> <pri> [sec]    Set player DM loadout\n"
+            "  ins_dm addspawn <x> <y> <z> [yaw]      Add custom spawn point\n"
+            "  ins_dm savespawns                      Save custom spawns to cfg/ins_dm/<map>.cfg\n"
+            "  ins_dm exec                            Reload cfg/ins_dm.cfg\n",
+            INSDM_VERSION);
+        return;
+    }
+
+    const char *sub = g_pEngine->Cmd_Argv(1);
+    if (_stricmp(sub, "set") == 0)
+    {
+        if (argc < 4) { Msg("[ins_dm] Usage: ins_dm set <key> <value>\n"); return; }
+        const char *key = g_pEngine->Cmd_Argv(2);
+        const char *val = g_pEngine->Cmd_Argv(3);
+        CfgVar *v = CfgFind(key);
+        if (!v) { Msg("[ins_dm] Unknown setting '%s'. Run 'ins_dm list'.\n", key); return; }
+        v->SetValue(val);
+        Msg("[ins_dm] %s = %s\n", v->Name(), v->GetString());
+        if (_stricmp(key, "mode") == 0)
+            SyncModeTransition(true);
+    }
+    else if (_stricmp(sub, "get") == 0)
+    {
+        if (argc < 3) { Msg("[ins_dm] Usage: ins_dm get <key>\n"); return; }
+        CfgVar *v = CfgFind(g_pEngine->Cmd_Argv(2));
+        if (!v) { Msg("[ins_dm] Unknown setting.\n"); return; }
+        Msg("[ins_dm] %s = \"%s\" (%s)\n", v->Name(), v->GetString(), v->Help());
+    }
+    else if (_stricmp(sub, "list") == 0)
+    {
+        Msg("[ins_dm] Settings (use 'ins_dm set <name> <val>'):\n");
+        for (CfgVar *v = CfgVar::s_head; v; v = v->m_next)
+            Msg("  %-22s = %-8s  %s\n", v->Name(), v->GetString(), v->Help());
+    }
+    else if (_stricmp(sub, "status") == 0)
+    {
+        const DMMatchState &st = DM_MatchGetState();
+        const char *mstr = (st.mode == DM_MODE_TDM) ? "TDM" : (st.mode == DM_MODE_FFA ? "FFA" : "OFF");
+        const char *sstr = (DM_SpawnsSource() == DMSPAWN_CONFIG) ? "custom cfg" :
+                           (DM_SpawnsSource() == DMSPAWN_NAV) ? ".nav mesh" :
+                           (DM_SpawnsSource() == DMSPAWN_ENTITY) ? "ins_spawnpoint" : "none";
+        Msg("[ins_dm] v%s | map=%s | mode=%s | phase=%d | spawns=%d (%s) | TDM=%d:%d\n",
+            INSDM_VERSION, s_szCurrentMap, mstr, st.phase, DM_SpawnsCount(), sstr,
+            st.teamScore[INS_TEAM_ONE], st.teamScore[INS_TEAM_TWO]);
+    }
+    else if (_stricmp(sub, "restart") == 0)
+    {
+        DM_MatchReset(insdm_mode.GetInt(), true);
+        Msg("[ins_dm] Match restarted.\n");
+    }
+    else if (_stricmp(sub, "loadout") == 0)
+    {
+        if (argc < 4)
+        {
+            Msg("[ins_dm] Usage: ins_dm loadout <userid> <primary|-> [secondary|-]\n");
+            return;
+        }
+        int userid = atoi(g_pEngine->Cmd_Argv(2));
+        const char *pri = g_pEngine->Cmd_Argv(3);
+        const char *sec = (argc >= 5) ? g_pEngine->Cmd_Argv(4) : "-";
+        char err[128] = {0};
+        if (DM_LoadoutSetByCommand(userid, pri, sec, err, sizeof(err)))
+            Msg("[ins_dm] Updated loadout for userid %d (%s / %s)\n", userid, pri, sec);
+        else
+            Msg("[ins_dm] loadout error: %s\n", err);
+    }
+    else if (_stricmp(sub, "addspawn") == 0)
+    {
+        if (argc < 5)
+        {
+            Msg("[ins_dm] Usage: ins_dm addspawn <x> <y> <z> [yaw]\n");
+            return;
+        }
+        float x = (float)atof(g_pEngine->Cmd_Argv(2));
+        float y = (float)atof(g_pEngine->Cmd_Argv(3));
+        float z = (float)atof(g_pEngine->Cmd_Argv(4));
+        float yaw = (argc >= 6) ? (float)atof(g_pEngine->Cmd_Argv(5)) : 0.0f;
+        if (DM_AddCustomSpawnAt(x, y, z, yaw))
+            Msg("[ins_dm] Added custom spawn #%d at (%.1f, %.1f, %.1f) yaw=%.1f\n",
+                DM_SpawnsCount(), x, y, z, yaw);
+        else
+            Msg("[ins_dm] Failed to add custom spawn (pool full).\n");
+    }
+    else if (_stricmp(sub, "savespawns") == 0)
+    {
+        char outPath[640] = {0};
+        if (DM_SaveCustomSpawnsForCurrentMap(outPath, sizeof(outPath)))
+            Msg("[ins_dm] Saved %d spawns to %s\n", DM_SpawnsCount(), outPath);
+        else
+            Msg("[ins_dm] Failed to save spawns (ensure cfg/ins_dm/ directory exists).\n");
+    }
+    else if (_stricmp(sub, "exec") == 0)
+    {
+        ExecuteCfgFile("cfg/ins_dm.cfg");
+        SyncModeTransition(false);
+    }
+    else
+    {
+        Msg("[ins_dm] Unknown subcommand '%s'. Run 'ins_dm' for help.\n", sub);
+    }
+}
+
+static ConCommand s_cmdInsDM("ins_dm", InsDM_ConCommand,
+                             "Insurgency Deathmatch (TDM & FFA) control command",
+                             FCVAR_PLUGIN);
+
+// ---- Plugin class ----------------------------------------------------------
+class CInsDMPlugin : public IServerPluginCallbacks, public IGameEventListener2
+{
+public:
+    CInsDMPlugin() {}
+    virtual ~CInsDMPlugin() {}
+
+    virtual bool Load(CreateInterfaceFn interfaceFactory, CreateInterfaceFn gameServerFactory)
+    {
+        g_pEngine = (IVEngineServer *)interfaceFactory(INTERFACEVERSION_VENGINESERVER, NULL);
+        g_pHelpers = (IServerPluginHelpers *)interfaceFactory(INTERFACEVERSION_ISERVERPLUGINHELPERS, NULL);
+        g_pEngineTrace = (IEngineTrace *)interfaceFactory(INTERFACEVERSION_ENGINETRACE_SERVER, NULL);
+        g_pGameEventManager = (IGameEventManager2 *)interfaceFactory(INTERFACEVERSION_GAMEEVENTSMANAGER2, NULL);
+        g_pCVar = (ICvar *)interfaceFactory(VENGINE_CVAR_INTERFACE_VERSION, NULL);
+
+        g_pPlayerInfoManager = (IPlayerInfoManager *)gameServerFactory(INTERFACEVERSION_PLAYERINFOMANAGER, NULL);
+        if (g_pPlayerInfoManager)
+            g_pGlobals = g_pPlayerInfoManager->GetGlobalVars();
+
+        if (!g_pEngine || !g_pPlayerInfoManager)
+        {
+            Warning("[ins_dm] Failed to acquire required interfaces (engine=%p playerinfo=%p)\n",
+                    (void *)g_pEngine, (void *)g_pPlayerInfoManager);
+            return false;
+        }
+
+        if (g_pCVar)
+            g_pCVar->RegisterConCommandBase(&s_cmdInsDM);
+
+        srand((unsigned int)time(NULL));
+        DM_ResolveUserMessages();
+        DM_RefreshCachedOffsets();
+        ExecuteCfgFile("cfg/ins_dm.cfg");
+
+        if (g_pGameEventManager)
+        {
+            g_pGameEventManager->AddListener(this, "player_spawn", true);
+            g_pGameEventManager->AddListener(this, "player_death", true);
+            g_pGameEventManager->AddListener(this, "round_reset", true);
+        }
+
+        Msg("[ins_dm] Loaded v%s (mode=%d)\n", INSDM_VERSION, insdm_mode.GetInt());
+        return true;
+    }
+
+    virtual void Unload(void)
+    {
+        if (g_pGameEventManager)
+            g_pGameEventManager->RemoveListener(this);
+
+        DM_HooksUninstallAll();
+        DM_SpawnsReset();
+        DM_LoadoutResetAll();
+
+        if (g_pCVar)
+            g_pCVar->UnlinkVariables(FCVAR_PLUGIN);
+
+        Msg("[ins_dm] Unloaded cleanly.\n");
+    }
+
+    virtual void Pause(void) {}
+    virtual void UnPause(void) {}
+    virtual const char *GetPluginDescription(void) { return "Insurgency Deathmatch (TDM & FFA) " INSDM_VERSION; }
+
+    virtual void LevelInit(char const *pMapName)
+    {
+        s_szCurrentMap[0] = 0;
+        if (pMapName)
+        {
+            strncpy(s_szCurrentMap, pMapName, sizeof(s_szCurrentMap) - 1);
+            s_szCurrentMap[sizeof(s_szCurrentMap) - 1] = 0;
+        }
+        memset(s_bPendingSpawnSetup, 0, sizeof(s_bPendingSpawnSetup));
+        s_nAppliedMode = -1;
+        s_bSpawnLoadPending = true;
+        s_flLevelStartTime = g_pGlobals ? g_pGlobals->curtime : 0.0f;
+
+        DM_ResetCachedOffsets();
+        DM_HooksOnLevelInit();
+        DM_SpawnsReset();
+        DM_LoadoutResetAll();
+        DM_LoadTeamNamesFromImc(s_szCurrentMap);
+
+        ExecuteCfgFile("cfg/ins_dm.cfg");
+        if (s_szCurrentMap[0])
+        {
+            char mapCfg[128];
+            _snprintf(mapCfg, sizeof(mapCfg), "cfg/ins_dm/map_%s.cfg", s_szCurrentMap);
+            ExecuteCfgFile(mapCfg);
+        }
+        DM_MatchOnLevelInit(s_szCurrentMap, insdm_mode.GetInt());
+    }
+
+    virtual void ServerActivate(edict_t *pEdictList, int edictCount, int clientMax)
+    {
+        (void)pEdictList; (void)edictCount; (void)clientMax;
+        DM_RefreshCachedOffsets();
+        DM_HooksInstallIfReady();
+        if (insdm_mode.GetInt() != DM_MODE_OFF)
+        {
+            SyncModeTransition(false);
+            if (DM_SpawnsCount() == 0 && s_szCurrentMap[0])
+                DM_SpawnsLoadForMap(s_szCurrentMap);
+            s_bSpawnLoadPending = false;
+            DM_DisableMapBarriers();
+        }
+    }
+
+    virtual void GameFrame(bool simulating)
+    {
+        if (!simulating || !g_pGlobals) return;
+
+        int mode = insdm_mode.GetInt();
+        if (mode != s_nAppliedMode)
+            SyncModeTransition(false);
+
+        if (mode == DM_MODE_OFF)
+            return;
+
+        DM_RefreshCachedOffsets();
+        DM_HooksInstallIfReady();
+
+        if (s_bSpawnLoadPending && s_szCurrentMap[0])
+        {
+            DM_SpawnsLoadForMap(s_szCurrentMap);
+            s_bSpawnLoadPending = false;
+        }
+
+        // Wait 0.5s after level init before killing map barriers so all entities exist
+        if (g_pGlobals->curtime - s_flLevelStartTime >= 0.5f)
+            DM_DisableMapBarriers();
+
+        // Keep reinforcements non-zero & disable native round timer expiry
+        DM_KeepRoundAlive();
+
+        // Process deferred post-spawn relocation + loadout + spawn protection
+        int maxCli = g_pGlobals->maxClients;
+        if (maxCli > INSDM_MAX_PLAYERS) maxCli = INSDM_MAX_PLAYERS;
+        for (int i = 1; i <= maxCli; i++)
+        {
+            if (!s_bPendingSpawnSetup[i]) continue;
+            s_bPendingSpawnSetup[i] = false;
+            if (!DM_IsPlayerAlive(i)) continue;
+
+            CBaseEntity *pPlayer = DM_GetBaseEntity(i);
+            if (pPlayer)
+                DM_HooksTryInstallPlayerVtable(pPlayer);
+
+            DM_RelocatePlayerToBestSpawn(i, mode);
+            DM_LoadoutApplyToPlayer(i);
+            DM_GrantSpawnProtection(i, insdm_spawn_protection.GetFloat());
+        }
+
+        // Auto-slot idle joiners, process individual respawns, and tick match/HUD/cleanup
+        DM_LoadoutTickAutoSlot();
+        DM_TickRespawns(!DM_MatchIsEnded());
+        DM_MatchTick();
+    }
+
+    virtual void LevelShutdown(void)
+    {
+        memset(s_bPendingSpawnSetup, 0, sizeof(s_bPendingSpawnSetup));
+        DM_ClearAllSpawnProtection();
+        DM_ClearAllRespawns();
+    }
+
+    virtual void ClientActive(edict_t *pEntity)
+    {
+        if (!pEntity || !g_pEngine) return;
+        int client = g_pEngine->IndexOfEdict(pEntity);
+        if (client >= 1 && client <= INSDM_MAX_PLAYERS)
+        {
+            DM_LoadoutOnClientConnect(client);
+            if (insdm_mode.GetInt() != DM_MODE_OFF && !DM_IsClientBot(client))
+            {
+                char msg[160];
+                _snprintf(msg, sizeof(msg), "[DM] %s active! Type !guns in chat to choose your weapons.",
+                          insdm_mode.GetInt() == DM_MODE_FFA ? "Free-for-All" : "Team Deathmatch");
+                DM_SendChat(client, msg);
+            }
+        }
+    }
+
+    virtual void ClientDisconnect(edict_t *pEntity)
+    {
+        if (!pEntity || !g_pEngine) return;
+        int client = g_pEngine->IndexOfEdict(pEntity);
+        if (client >= 1 && client <= INSDM_MAX_PLAYERS)
+        {
+            s_bPendingSpawnSetup[client] = false;
+            DM_CancelPlayerRespawn(client);
+            DM_BreakSpawnProtection(client);
+            DM_LoadoutOnClientDisconnect(client);
+            DM_MatchOnClientDisconnect(client);
+        }
+    }
+
+    virtual void ClientPutInServer(edict_t *pEntity, char const *playername)
+    {
+        (void)pEntity; (void)playername;
+    }
+    virtual void SetCommandClient(int index) { (void)index; }
+    virtual void ClientSettingsChanged(edict_t *pEdict) { (void)pEdict; }
+    virtual PLUGIN_RESULT ClientConnect(bool *bAllowConnect, edict_t *pEntity,
+                                        const char *pszName, const char *pszAddress,
+                                        char *reject, int maxrejectlen)
+    {
+        (void)bAllowConnect; (void)pEntity; (void)pszName;
+        (void)pszAddress; (void)reject; (void)maxrejectlen;
+        return PLUGIN_CONTINUE;
+    }
+
+    virtual PLUGIN_RESULT ClientCommand(edict_t *pEntity)
+    {
+        if (!pEntity || !g_pEngine || insdm_mode.GetInt() == DM_MODE_OFF)
+            return PLUGIN_CONTINUE;
+
+        int client = g_pEngine->IndexOfEdict(pEntity);
+        if (client < 1 || client > INSDM_MAX_PLAYERS)
+            return PLUGIN_CONTINUE;
+
+        const char *cmd = g_pEngine->Cmd_Argv(0);
+        if (!cmd || !cmd[0]) return PLUGIN_CONTINUE;
+
+        // Native ShowMenu response
+        if (_stricmp(cmd, "menuselect") == 0 && g_pEngine->Cmd_Argc() >= 2)
+        {
+            int key = atoi(g_pEngine->Cmd_Argv(1));
+            if (DM_LoadoutHandleMenuSelect(client, key))
+                return PLUGIN_STOP;
+            return PLUGIN_CONTINUE;
+        }
+
+        // Direct console commands
+        if (_stricmp(cmd, "guns") == 0 || _stricmp(cmd, "dm_guns") == 0)
+        {
+            DM_LoadoutOpenMenu(client);
+            return PLUGIN_STOP;
+        }
+
+        // Chat commands (`say` / `say_team`)
+        if (_stricmp(cmd, "say") == 0 || _stricmp(cmd, "say_team") == 0)
+        {
+            const char *arg = (g_pEngine->Cmd_Argc() >= 2) ? g_pEngine->Cmd_Argv(1) : "";
+            while (*arg == ' ' || *arg == '\t' || *arg == '"') arg++;
+            if (_strnicmp(arg, "!guns", 5) == 0 || _strnicmp(arg, "/guns", 5) == 0 ||
+                _stricmp(arg, "guns") == 0)
+            {
+                DM_LoadoutOpenMenu(client);
+                return PLUGIN_STOP;
+            }
+            if (_strnicmp(arg, "!score", 6) == 0 || _strnicmp(arg, "/score", 6) == 0 ||
+                _strnicmp(arg, "!dm", 3) == 0)
+            {
+                DM_MatchPrintScoreToClient(client);
+                return PLUGIN_STOP;
+            }
+        }
+
+        return PLUGIN_CONTINUE;
+    }
+
+    virtual PLUGIN_RESULT NetworkIDValidated(const char *pszUserName, const char *pszNetworkID)
+    {
+        (void)pszUserName; (void)pszNetworkID;
+        return PLUGIN_CONTINUE;
+    }
+
+    // ---- IGameEventListener2 -----------------------------------------------
+    virtual void FireGameEvent(IGameEvent *event)
+    {
+        if (!event || insdm_mode.GetInt() == DM_MODE_OFF) return;
+        const char *name = event->GetName();
+        if (!name) return;
+
+        if (strcmp(name, "player_spawn") == 0)
+        {
+            // Ignore dead-spawns (Insurgency fires player_spawn with dead=true on join)
+            if (event->GetBool("dead"))
+                return;
+            int client = DM_FindClientByUserId(event->GetInt("userid"));
+            if (client >= 1 && client <= INSDM_MAX_PLAYERS)
+            {
+                DM_CancelPlayerRespawn(client);
+                s_bPendingSpawnSetup[client] = true;
+            }
+        }
+        else if (strcmp(name, "player_death") == 0)
+        {
+            int victim = DM_FindClientByUserId(event->GetInt("userid"));
+            int attacker = DM_FindClientByUserId(event->GetInt("attacker"));
+
+            if (victim >= 1 && victim <= INSDM_MAX_PLAYERS)
+            {
+                s_bPendingSpawnSetup[victim] = false;
+                DM_BreakSpawnProtection(victim);
+                if (!DM_MatchIsEnded())
+                    DM_SchedulePlayerRespawn(victim, insdm_respawn_delay.GetFloat());
+            }
+
+            if (attacker >= 1 && attacker <= INSDM_MAX_PLAYERS && attacker != victim)
+                DM_LoadoutOnPlayerKill(attacker);
+
+            DM_MatchOnPlayerDeath(attacker, victim);
+        }
+        else if (strcmp(name, "round_reset") == 0)
+        {
+            // Re-clear any recreated map barriers after a round reset
+            DM_HooksOnLevelInit();
+            DM_ApplyModeConVars(insdm_mode.GetInt());
+        }
+    }
+};
+
+static CInsDMPlugin g_InsDMPlugin;
+
+// ---- Hand-rolled CreateInterface (standalone VSP, no MetaMod required) -----
+#ifdef _LINUX
+  #define VSP_EXPORT extern "C" __attribute__((visibility("default")))
+#else
+  #define VSP_EXPORT extern "C" __declspec(dllexport)
+#endif
+
+VSP_EXPORT void *CreateInterface(const char *pName, int *pReturnCode)
+{
+    if (pName && strcmp(pName, INTERFACEVERSION_ISERVERPLUGINCALLBACKS) == 0)
+    {
+        if (pReturnCode) *pReturnCode = IFACE_OK;
+        return static_cast<IServerPluginCallbacks *>(&g_InsDMPlugin);
+    }
+    if (pReturnCode) *pReturnCode = IFACE_FAILED;
+    return NULL;
+}

@@ -46,6 +46,7 @@ IServerPluginHelpers *g_pHelpers = NULL;
 CfgVar insdm_mode("mode", "1", "Deathmatch mode: 0=off, 1=TDM, 2=FFA");
 CfgVar insdm_respawn_delay("respawn_delay", "2.5", "Individual respawn delay in seconds");
 CfgVar insdm_spawn_protection("spawn_protection", "1.5", "Spawn protection duration in seconds (broken on fire)");
+CfgVar insdm_spawn_protection_alpha("spawn_protection_alpha", "128", "Alpha opacity for spawn-protected players (0-255; 255=opaque/disabled)");
 CfgVar insdm_spawn_min_dist("spawn_min_dist", "400", "Minimum preferred distance from enemies when spawning");
 CfgVar insdm_spawn_ideal_dist("spawn_ideal_dist", "950", "Ideal engagement distance from nearest enemy when spawning");
 CfgVar insdm_scorelimit_tdm("scorelimit_tdm", "75", "Team kills required to win TDM (0=disabled)");
@@ -708,6 +709,7 @@ public:
 
         if (s_bLevelActive)
         {
+            DM_ClearAllSpawnProtection();
             DM_SetObjectivesHidden(false);
             DM_SetFFMsgSuppressed(false);
         }
@@ -839,8 +841,9 @@ public:
                 DM_SendClearObjOrder(i);
         }
 
-        // Auto-slot idle joiners, process individual respawns, and tick match/HUD/cleanup
+        // Auto-slot idle joiners, expire spawn-protection transparency, process respawns, and tick match/HUD/cleanup
         DM_LoadoutTickAutoSlot();
+        DM_TickSpawnProtection();
         DM_TickRespawns(!DM_MatchIsEnded());
         DM_MatchTick();
     }

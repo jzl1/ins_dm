@@ -79,6 +79,18 @@ const char *DM_GetMapBarrierAction(const char *mapName,
     return NULL;
 }
 
+int DM_ClampSpawnProtectionAlpha(int alpha)
+{
+    if (alpha < 0) return 0;
+    if (alpha > 255) return 255;
+    return alpha;
+}
+
+bool DM_ShouldApplySpawnProtectionVisual(float durationSec, int alpha)
+{
+    return (durationSec > 0.0f) && (DM_ClampSpawnProtectionAlpha(alpha) < 255);
+}
+
 #ifndef TESTING_NATIVE
 #include "tier0/dbg.h"
 #include "eiface.h"
@@ -93,11 +105,13 @@ const char *DM_GetMapBarrierAction(const char *mapName,
 
 extern CfgVar insdm_mode;
 extern CfgVar insdm_respawn_delay;
+extern CfgVar insdm_spawn_protection_alpha;
 extern CfgVar insdm_scoreboard_kd;
 extern CfgVar insdm_debug;
 
 // ---- Per-client spawn protection & respawn state ---------------------------
 static float s_flSpawnProtUntil[INSDM_MAX_PLAYERS + 1];
+static bool  s_bSpawnProtVisualActive[INSDM_MAX_PLAYERS + 1];
 static float s_flRespawnAt[INSDM_MAX_PLAYERS + 1];
 static float s_flWaveFallbackAt[INSDM_MAX_PLAYERS + 1];
 static bool  s_bBarriersCleared = false;
@@ -599,15 +613,37 @@ void DM_KeepRoundAlive()
 }
 
 // ---- Spawn protection ------------------------------------------------------
+static void ClearSpawnProtectionVisual(int client)
+{
+    if (client < 1 || client > INSDM_MAX_PLAYERS) return;
+    if (s_bSpawnProtVisualActive[client])
+    {
+        s_bSpawnProtVisualActive[client] = false;
+        DM_SetPlayerRenderAlpha(client, false, 255);
+    }
+}
+
 void DM_GrantSpawnProtection(int client, float durationSec)
 {
     if (client < 1 || client > INSDM_MAX_PLAYERS || !g_pGlobals) return;
     if (durationSec <= 0.0f)
     {
         s_flSpawnProtUntil[client] = 0.0f;
+        ClearSpawnProtectionVisual(client);
         return;
     }
     s_flSpawnProtUntil[client] = g_pGlobals->curtime + durationSec;
+
+    int alpha = DM_ClampSpawnProtectionAlpha(insdm_spawn_protection_alpha.GetInt());
+    if (DM_ShouldApplySpawnProtectionVisual(durationSec, alpha))
+    {
+        DM_SetPlayerRenderAlpha(client, true, alpha);
+        s_bSpawnProtVisualActive[client] = true;
+    }
+    else
+    {
+        ClearSpawnProtectionVisual(client);
+    }
 }
 
 void DM_BreakSpawnProtection(int client)
@@ -619,6 +655,7 @@ void DM_BreakSpawnProtection(int client)
         if (insdm_debug.GetBool())
             Msg("[ins_dm] Spawn protection cleared early on fire for client %d\n", client);
     }
+    ClearSpawnProtectionVisual(client);
 }
 
 bool DM_IsSpawnProtected(int client)
@@ -628,14 +665,52 @@ bool DM_IsSpawnProtected(int client)
     if (g_pGlobals->curtime >= s_flSpawnProtUntil[client])
     {
         s_flSpawnProtUntil[client] = 0.0f;
+        ClearSpawnProtectionVisual(client);
         return false;
     }
     return true;
 }
 
+void DM_TickSpawnProtection()
+{
+    if (!g_pGlobals) return;
+    int maxCli = g_pGlobals->maxClients;
+    if (maxCli > INSDM_MAX_PLAYERS) maxCli = INSDM_MAX_PLAYERS;
+    float now = g_pGlobals->curtime;
+    int alpha = DM_ClampSpawnProtectionAlpha(insdm_spawn_protection_alpha.GetInt());
+
+    for (int i = 1; i <= maxCli; i++)
+    {
+        if (s_flSpawnProtUntil[i] > 0.0f)
+        {
+            if (!DM_IsClientInGame(i) || !DM_IsPlayerAlive(i) || now >= s_flSpawnProtUntil[i])
+            {
+                s_flSpawnProtUntil[i] = 0.0f;
+                ClearSpawnProtectionVisual(i);
+            }
+            else if (alpha >= 255)
+            {
+                ClearSpawnProtectionVisual(i);
+            }
+            else
+            {
+                DM_SetPlayerRenderAlpha(i, true, alpha);
+                s_bSpawnProtVisualActive[i] = true;
+            }
+        }
+        else if (s_bSpawnProtVisualActive[i])
+        {
+            ClearSpawnProtectionVisual(i);
+        }
+    }
+}
+
 void DM_ClearAllSpawnProtection()
 {
+    for (int i = 1; i <= INSDM_MAX_PLAYERS; i++)
+        ClearSpawnProtectionVisual(i);
     memset(s_flSpawnProtUntil, 0, sizeof(s_flSpawnProtUntil));
+    memset(s_bSpawnProtVisualActive, 0, sizeof(s_bSpawnProtVisualActive));
 }
 
 // ---- Per-player respawn queue ----------------------------------------------

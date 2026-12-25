@@ -225,6 +225,8 @@ static int s_off_Player_ActiveWeapon = -1;
 static int s_off_Player_NextAttack = -1;
 static int s_off_Player_Squad = -1;
 static int s_off_Player_Slot = -1;
+static int s_off_Player_RenderMode = -1;
+static int s_off_Player_ClrRender = -1;
 
 static int s_off_Weapon_Clip = -1;
 static int s_off_Weapon_TimeIdle = -1;
@@ -440,6 +442,45 @@ void DM_SyncPlayerScoreboardKD(int client, int kills, int deaths)
     memcpy(masked, stats, INSDM_GAME_STATS_SIZE);
 }
 
+void DM_SetPlayerRenderAlpha(int client, bool translucent, int alpha)
+{
+    edict_t *ed = DM_GetPlayerEdict(client);
+    CBaseEntity *pPlayer = DM_GetBaseEntity(client);
+    if (!ed || !pPlayer) return;
+
+    if (s_off_Player_RenderMode < 0)
+        s_off_Player_RenderMode = DM_FindSendPropOffset("CINSPlayer", "m_nRenderMode");
+    if (s_off_Player_ClrRender < 0)
+        s_off_Player_ClrRender = DM_FindSendPropOffset("CINSPlayer", "m_clrRender");
+    if (s_off_Player_RenderMode < 0 || s_off_Player_ClrRender < 0)
+        return;
+
+    if (alpha < 0) alpha = 0;
+    if (alpha > 255) alpha = 255;
+
+    // kRenderNormal = 0, kRenderTransColor = 1 (standard Source 2006 translucent studio model mode)
+    unsigned char wantMode = (translucent && alpha < 255) ? 1 : 0;
+    unsigned char wantClr[4] = { 255, 255, 255, (translucent && alpha < 255) ? (unsigned char)alpha : (unsigned char)255 };
+
+    unsigned char *pMode = (unsigned char *)pPlayer + s_off_Player_RenderMode;
+    unsigned char *pClr = (unsigned char *)pPlayer + s_off_Player_ClrRender;
+
+    bool dirty = false;
+    if (*pMode != wantMode)
+    {
+        *pMode = wantMode;
+        dirty = true;
+    }
+    if (memcmp(pClr, wantClr, 4) != 0)
+    {
+        memcpy(pClr, wantClr, 4);
+        dirty = true;
+    }
+
+    if (dirty)
+        DM_MarkEdictChanged(ed);
+}
+
 void DM_ResetCachedOffsets()
 {
     s_off_PlayTeam_TeamNum = -1;
@@ -453,6 +494,8 @@ void DM_ResetCachedOffsets()
     s_off_Player_NextAttack = -1;
     s_off_Player_Squad = -1;
     s_off_Player_Slot = -1;
+    s_off_Player_RenderMode = -1;
+    s_off_Player_ClrRender = -1;
     s_off_Weapon_Clip = -1;
     s_off_Weapon_TimeIdle = -1;
     s_off_Weapon_NextPrimaryAttack = -1;
@@ -490,6 +533,8 @@ void DM_RefreshCachedOffsets()
         s_off_Player_NextAttack = DM_FindSendPropOffset("CINSPlayer", "m_flNextAttack");
         s_off_Player_Squad = DM_FindSendPropOffset("CINSPlayer", "m_iSquad");
         s_off_Player_Slot = DM_FindSendPropOffset("CINSPlayer", "m_iSlot");
+        s_off_Player_RenderMode = DM_FindSendPropOffset("CINSPlayer", "m_nRenderMode");
+        s_off_Player_ClrRender = DM_FindSendPropOffset("CINSPlayer", "m_clrRender");
     }
 
     if (s_off_Weapon_Clip < 0)

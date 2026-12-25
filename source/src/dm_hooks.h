@@ -24,9 +24,12 @@ void        DM_KeepRoundAlive();
 void        DM_SetFFMsgSuppressed(bool suppress);
 
 // Spawn protection
+int  DM_ClampSpawnProtectionAlpha(int alpha);
+bool DM_ShouldApplySpawnProtectionVisual(float durationSec, int alpha);
 void DM_GrantSpawnProtection(int client, float durationSec);
 void DM_BreakSpawnProtection(int client);
 bool DM_IsSpawnProtected(int client);
+void DM_TickSpawnProtection();
 void DM_ClearAllSpawnProtection();
 
 // Individual per-player respawn queue

@@ -48,6 +48,7 @@ int       DM_FindSendPropOffset(const char *serverClassName, const char *propNam
 SendProp *DM_FindSendProp(const char *serverClassName, const char *propName);
 void      DM_MarkRulesProxyChanged();
 void      DM_SyncPlayerScoreboardKD(int client, int kills, int deaths);
+void      DM_SetPlayerRenderAlpha(int client, bool translucent, int alpha);
 
 // ---- Player queries & entity helpers ---------------------------------------
 edict_t     *DM_GetPlayerEdict(int client);

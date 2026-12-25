@@ -312,6 +312,22 @@ static void TestMapBarrierActions()
           "cross-map isolation: ins_trigger ignored on ins_karkar");
 }
 
+static void TestSpawnProtectionVisualLogic()
+{
+    CHECK(DM_ClampSpawnProtectionAlpha(-50) == 0, "negative spawn_protection_alpha clamps to 0");
+    CHECK(DM_ClampSpawnProtectionAlpha(0) == 0, "spawn_protection_alpha 0 stays 0");
+    CHECK(DM_ClampSpawnProtectionAlpha(128) == 128, "spawn_protection_alpha 128 stays 128");
+    CHECK(DM_ClampSpawnProtectionAlpha(255) == 255, "spawn_protection_alpha 255 stays 255");
+    CHECK(DM_ClampSpawnProtectionAlpha(999) == 255, "spawn_protection_alpha > 255 clamps to 255");
+
+    CHECK(!DM_ShouldApplySpawnProtectionVisual(0.0f, 128), "zero duration disables visual");
+    CHECK(!DM_ShouldApplySpawnProtectionVisual(-1.0f, 128), "negative duration disables visual");
+    CHECK(!DM_ShouldApplySpawnProtectionVisual(1.5f, 255), "alpha 255 disables visual");
+    CHECK(!DM_ShouldApplySpawnProtectionVisual(1.5f, 300), "alpha > 255 disables visual");
+    CHECK(DM_ShouldApplySpawnProtectionVisual(1.5f, 128), "positive duration + alpha 128 enables visual");
+    CHECK(DM_ShouldApplySpawnProtectionVisual(1.5f, 0), "positive duration + alpha 0 enables visual");
+}
+
 int main()
 {
     printf("Running ins_dm native unit tests...\n");
@@ -322,6 +338,7 @@ int main()
     TestWeaponCatalog();
     TestTDMAndFFAMatchLogic();
     TestMapBarrierActions();
+    TestSpawnProtectionVisualLogic();
     printf("Result: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

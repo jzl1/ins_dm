@@ -6,7 +6,7 @@ Zero MetaMod or SourceMod dependency.
 ## Features
 - **Team Deathmatch (`mode 1`) & Free-for-All (`mode 2`):** Live-switchable via `ins_dm set mode 0|1|2` using the single-ConCommand `CfgVar` pattern (avoids Source 2006 ConVar autocomplete crashes).
 - **Hybrid Smart Spawns:** Loads per-map custom spawn configs (`cfg/ins_dm/<map>.cfg`), falls back to map-wide sampling of existing v4..v9 `.nav` meshes (`addons/insbots_nav/<map>.nav` or `maps/<map>.nav`), then `ins_spawnpoint` entities — scored by hull clearance, enemy LOS, and engagement distance.
-- **Individual Respawns & Spawn Protection:** Per-player respawn delay (default `2.5s`) with spawn protection (default `1.5s`, broken immediately on firing via `CINSPlayer::NoteWeaponFired`).
+- **Individual Respawns & Spawn Protection:** Per-player respawn delay (default `2.5s`) with spawn protection (default `1.5s`, semi-transparent via `spawn_protection_alpha`, broken immediately on firing via `CINSPlayer::NoteWeaponFired`).
 - **Full DM Weapon Menu (`!guns`):** Native `ShowMenu` + `menuselect` loadout picker (all USMC & Iraqi rifles/SMGs/LMGs/shotguns/snipers/pistols; explosives toggleable, default off), active-magazine refill on kill, auto-slotting for joiners, and `ins_dm loadout <userid> <primary> [secondary]` for external scripting.
 - **Match Lifecycle & Cleanup:** Optional warmup, configurable TDM/FFA score & time limits, compact `HudMsg` scoreboard, end-of-match top-3 summary, `sm_nextmap` / `mapcycle.txt` rotation, and built-in dropped-weapon / ragdoll cleanup.
 
@@ -18,6 +18,7 @@ ins_dm set scorelimit_ffa 30
 ins_dm set timelimit 15
 ins_dm set respawn_delay 2.5
 ins_dm set spawn_protection 1.5
+ins_dm set spawn_protection_alpha 128
 ins_dm set allow_explosives 0
 ins_dm set refill_on_kill 1
 ```

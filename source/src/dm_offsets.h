@@ -183,7 +183,9 @@
 
 // ---- Engine constants ------------------------------------------------------
 #define INSDM_MAX_PLAYERS                          64
-#define INSDM_VERSION_NUM                          "0.1.0"
+#ifndef INSDM_VERSION_NUM
+  #define INSDM_VERSION_NUM                        "0.1.0"
+#endif
 #ifndef INSDM_VERSION_SUFFIX
   #define INSDM_VERSION_SUFFIX                     ""
 #endif

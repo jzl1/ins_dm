@@ -8,10 +8,14 @@ BUILD := build
 OUT := ../ins_dm_i486.so
 
 BUILD_TIME ?= $(shell LC_ALL=C date -u '+%b %d %Y %H:%M:%S')
+VERSION_NUM ?=
 VERSION_SUFFIX ?=
 ARCH := -m32 -mtune=i686 -march=pentium3 -mmmx -O2
 DEFS := -D_LINUX -DARCH=i486 -DNDEBUG -DBUILD_TIMESTAMP="\"${BUILD_TIME}\""
-ifneq ($(VERSION_SUFFIX),)
+ifneq ($(strip $(VERSION_NUM)),)
+DEFS += -DINSDM_VERSION_NUM="\"${VERSION_NUM}\""
+endif
+ifneq ($(strip $(VERSION_SUFFIX)),)
 DEFS += -DINSDM_VERSION_SUFFIX="\"${VERSION_SUFFIX}\""
 endif
 DEFS += -Dstricmp=strcasecmp -D_stricmp=strcasecmp -D_strnicmp=strncasecmp -Dstrnicmp=strncasecmp

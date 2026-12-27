@@ -32,8 +32,8 @@ extern CfgVar insdm_debug;
 static const DMWeaponDef s_weaponCatalog[] = {
     // Primaries (non-explosive) — weighted heavily toward rifles/carbines,
     // with smaller shares for LMGs, DMRs/snipers, and shotguns.
-    {  4, "m4",      "M4A1",           DMWPN_PRIMARY,   30, 5, false, 14 },
-    {  5, "m4med",   "M4A1 Aimpoint",  DMWPN_PRIMARY,   30, 5, false, 12 },
+    {  4, "m4",      "M4A1 Aimpoint",  DMWPN_PRIMARY,   30, 5, false, 14 },
+    {  5, "m4med",   "M4A1 Vert Grip", DMWPN_PRIMARY,   30, 5, false, 12 },
     {  2, "m16a4",   "M16A4",          DMWPN_PRIMARY,   30, 5, false, 12 },
     { 14, "ak47",    "AK-47",          DMWPN_PRIMARY,   30, 5, false, 14 },
     { 24, "aks74u",  "AKS-74U",        DMWPN_PRIMARY,   30, 5, false, 12 },

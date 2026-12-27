@@ -712,6 +712,7 @@ public:
             DM_ClearAllSpawnProtection();
             DM_SetObjectivesHidden(false);
             DM_SetFFMsgSuppressed(false);
+            DM_SetCommanderPromotionsSuppressed(false);
         }
         UninstallChatCommandHooks();
         DM_HooksUninstallAll();
@@ -778,6 +779,7 @@ public:
             // Defer barrier Kill/KillHierarchy inputs until GameFrame() so we never
             // enqueue deletions prior to CServerGameDLL::ServerActivate()->ResetDeleteList().
             DM_SetObjectivesHidden(true);
+            DM_SetCommanderPromotionsSuppressed(true);
         }
     }
 

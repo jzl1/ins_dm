@@ -905,6 +905,39 @@ void DM_ClearAllSquadObjOrders(bool forceBroadcast)
         DM_SendClearObjOrder(0);
 }
 
+void DM_SetCommanderPromotionsSuppressed(bool suppress)
+{
+    if (!g_pEngine) return;
+    int maxEnts = (g_pGlobals && g_pGlobals->maxEntities > 0)
+        ? g_pGlobals->maxEntities
+        : g_pEngine->GetEntityCount();
+
+    for (int i = 1; i < maxEnts; i++)
+    {
+        edict_t *ed = g_pEngine->PEntityOfEntIndex(i);
+        if (!ed || ed->IsFree()) continue;
+        IServerNetworkable *net = ed->GetNetworkable();
+        if (!net) continue;
+        ServerClass *sc = net->GetServerClass();
+        if (!sc || !sc->GetName() || strcmp(sc->GetName(), "CINSSquad") != 0)
+            continue;
+
+        IServerUnknown *unk = ed->GetUnknown();
+        CBaseEntity *ent = unk ? unk->GetBaseEntity() : NULL;
+        if (!ent) continue;
+
+        // Non-networked CINSSquad promotion state (not in DT_INSSquad):
+        // holding m_bWaitingForPromoResponse=1 with m_hPendingCommander=INVALID
+        // makes SelectNewCommander(), CmdrPromotionThink(), RemovePlayer(), and
+        // PromotionResponse() short-circuit cleanly without emitting PromotionResponse.
+        unsigned int  *pPendingHandle = (unsigned int *)((char *)ent + INSDM_SQUAD_PENDING_CMDR_HANDLE_OFFSET);
+        unsigned char *pPromoPending  = (unsigned char *)((char *)ent + INSDM_SQUAD_PROMO_PENDING_OFFSET);
+        float         *pNoCmdrTimer   = (float *)((char *)ent + INSDM_SQUAD_NO_CMDR_TIMER_OFFSET);
+
+        DM_ApplyCommanderPromoSuppression(suppress, pPendingHandle, pPromoPending, pNoCmdrTimer);
+    }
+}
+
 void DM_ClearAllPlayerCurrentObjectives()
 {
     if (!g_pGlobals || !g_pEngine) return;

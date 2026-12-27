@@ -80,6 +80,7 @@ void DM_MarkEdictChanged(edict_t *ed);
 void DM_ResetSavedObjectives();
 void DM_SetObjectivesHidden(bool hide);
 void DM_ClearAllSquadObjOrders(bool forceBroadcast);
+void DM_SetCommanderPromotionsSuppressed(bool suppress);
 void DM_ClearAllPlayerCurrentObjectives();
 
 // ---- Player actions (virtual calls) ----------------------------------------

@@ -32,8 +32,12 @@ bool DM_IsSpawnProtected(int client);
 void DM_TickSpawnProtection();
 void DM_ClearAllSpawnProtection();
 
-// Individual per-player respawn queue
+// Individual per-player respawn queue & commander promotion suppression
 bool DM_ShouldClearReinforcementTimer(float startReinforceTime, float now, float allowFallbackUntil);
+bool DM_ApplyCommanderPromoSuppression(bool suppress,
+                                       unsigned int *pPendingHandle,
+                                       unsigned char *pPromoPending,
+                                       float *pNoCmdrTimer);
 void DM_SchedulePlayerRespawn(int client, float delaySec);
 void DM_CancelPlayerRespawn(int client);
 void DM_ClearAllRespawns();

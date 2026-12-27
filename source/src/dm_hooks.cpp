@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "dm_hooks.h"
+#include "dm_offsets.h"
 
 // ---- Pure testable map-barrier rule table ----------------------------------
 static bool BarrierStrEqI(const char *a, const char *b)
@@ -98,6 +99,46 @@ bool DM_ShouldClearReinforcementTimer(float startReinforceTime, float now, float
     if (allowFallbackUntil > 0.0f && now < allowFallbackUntil)
         return false;
     return true;
+}
+
+bool DM_ApplyCommanderPromoSuppression(bool suppress,
+                                       unsigned int *pPendingHandle,
+                                       unsigned char *pPromoPending,
+                                       float *pNoCmdrTimer)
+{
+    if (!pPendingHandle || !pPromoPending || !pNoCmdrTimer)
+        return false;
+
+    if (suppress)
+    {
+        bool changed = false;
+        if (*pPendingHandle != INSDM_INVALID_EHANDLE_INDEX)
+        {
+            *pPendingHandle = INSDM_INVALID_EHANDLE_INDEX;
+            changed = true;
+        }
+        if (*pPromoPending != 1)
+        {
+            *pPromoPending = 1;
+            changed = true;
+        }
+        if (*pNoCmdrTimer != 0.0f)
+        {
+            *pNoCmdrTimer = 0.0f;
+            changed = true;
+        }
+        return changed;
+    }
+
+    // Restore only from our own sentinel state (pending flag set with invalid
+    // handle) so a genuine stock promotion in progress is never clobbered.
+    if (*pPendingHandle == INSDM_INVALID_EHANDLE_INDEX && *pPromoPending != 0)
+    {
+        *pPromoPending = 0;
+        *pNoCmdrTimer = 0.0f;
+        return true;
+    }
+    return false;
 }
 
 #ifndef TESTING_NATIVE
@@ -488,6 +529,7 @@ void DM_ApplyModeConVars(int mode)
     if (mode == DM_MODE_OFF)
     {
         DM_SetFFMsgSuppressed(false);
+        DM_SetCommanderPromotionsSuppressed(false);
         DM_RestoreAllSavedConVars();
         return;
     }
@@ -500,6 +542,7 @@ void DM_ApplyModeConVars(int mode)
     DM_SetSavedConVarInt("ins_spawnprotection", 0);
     DM_SetSavedConVarInt("mp_friendlyfire", (mode == DM_MODE_FFA) ? 1 : 0);
     DM_SetFFMsgSuppressed(mode == DM_MODE_FFA);
+    DM_SetCommanderPromotionsSuppressed(true);
 }
 
 void DM_DisableMapBarriers(const char *mapName, bool markDone, bool force)
@@ -619,6 +662,10 @@ void DM_KeepRoundAlive()
     //    never emits "X Attacked a Teammate" or the friendly-hit hint.
     if (insdm_mode.GetInt() == DM_MODE_FFA)
         DM_SetFFMsgSuppressed(true);
+
+    // 5. Suppress CINSSquad commander promotion prompts ("You have been selected
+    //    for a promotion...") by holding the non-networked pending-promo sentinel.
+    DM_SetCommanderPromotionsSuppressed(true);
 }
 
 // ---- Spawn protection ------------------------------------------------------

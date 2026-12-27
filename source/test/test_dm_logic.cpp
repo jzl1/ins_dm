@@ -340,6 +340,56 @@ static void TestReinforcementTimerSuppression()
           "fallback wave timer is cleared once grace window expires");
 }
 
+static void TestCommanderPromoSuppression()
+{
+    unsigned int handle = INSDM_INVALID_EHANDLE_INDEX;
+    unsigned char pending = 0;
+    float timer = 30.0f;
+
+    CHECK(!DM_ApplyCommanderPromoSuppression(true, NULL, &pending, &timer),
+          "null handle pointer returns false");
+    CHECK(!DM_ApplyCommanderPromoSuppression(true, &handle, NULL, &timer),
+          "null pending pointer returns false");
+    CHECK(!DM_ApplyCommanderPromoSuppression(true, &handle, &pending, NULL),
+          "null timer pointer returns false");
+
+    CHECK(DM_ApplyCommanderPromoSuppression(true, &handle, &pending, &timer),
+          "enabling suppression from default squad state modifies fields");
+    CHECK(handle == INSDM_INVALID_EHANDLE_INDEX && pending == 1 && timer == 0.0f,
+          "suppressed squad holds invalid handle, pending=1, timer=0");
+
+    CHECK(!DM_ApplyCommanderPromoSuppression(true, &handle, &pending, &timer),
+          "re-applying suppression on already-suppressed squad is a no-op");
+
+    // Simulate a live promotion already in flight when DM turns on
+    handle = 0x00010002u;
+    pending = 1;
+    timer = 5.0f;
+    CHECK(DM_ApplyCommanderPromoSuppression(true, &handle, &pending, &timer),
+          "enabling suppression clears an in-flight pending commander handle");
+    CHECK(handle == INSDM_INVALID_EHANDLE_INDEX && pending == 1 && timer == 0.0f,
+          "in-flight promotion replaced with sentinel state");
+
+    // Restore when DM switches off
+    timer = 12.0f;
+    CHECK(DM_ApplyCommanderPromoSuppression(false, &handle, &pending, &timer),
+          "disabling suppression restores sentinel state back to stock");
+    CHECK(handle == INSDM_INVALID_EHANDLE_INDEX && pending == 0 && timer == 0.0f,
+          "restored squad has pending=0 and timer=0");
+
+    CHECK(!DM_ApplyCommanderPromoSuppression(false, &handle, &pending, &timer),
+          "disabling suppression when already restored is a no-op");
+
+    // Genuine stock promotion in progress must not be clobbered by suppress=false
+    handle = 0x00020003u;
+    pending = 1;
+    timer = 0.0f;
+    CHECK(!DM_ApplyCommanderPromoSuppression(false, &handle, &pending, &timer),
+          "disabling suppression leaves genuine stock promotion untouched");
+    CHECK(handle == 0x00020003u && pending == 1,
+          "stock promotion handle and flag preserved");
+}
+
 static void TestRefillOnKillLogic()
 {
     CHECK(DM_ResolveActiveWeaponClipCap(14, 200) == 30, "AK-47 uses its own 30-round cap");
@@ -385,6 +435,7 @@ int main()
     TestMapBarrierActions();
     TestSpawnProtectionVisualLogic();
     TestReinforcementTimerSuppression();
+    TestCommanderPromoSuppression();
     TestRefillOnKillLogic();
     printf("Result: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -109,13 +109,25 @@
 #define INSDM_GAME_STATS_DEATHS_OFFSET             16
 
 // ---- CINSSquad member field offsets ----------------------------------------
-// Verified in server_i486.i64 (CINSSquad::ResetObjOrders @ 0x536972)
-// and server.i64 (sub_10019A90): CObjOrder m_ObjOrders (CINSObjective * pointer)
+// Verified in server_i486.i64 (CINSSquad::Init @ 0x535828, CmdrPromotionThink @
+// 0x535D9C, SelectNewCommander @ 0x536172, ResetObjOrders @ 0x536972) and
+// server.i64 (sub_10019D00, sub_1001A230, sub_10019A90):
+//   CHandle<CBaseEntity> m_hPendingCommander
+//   bool                 m_bWaitingForPromoResponse
+//   float                m_flNoCmdrTimer
+//   CObjOrder            m_ObjOrders (CINSObjective * pointer)
 #ifdef _LINUX
+  #define INSDM_SQUAD_PENDING_CMDR_HANDLE_OFFSET   0x360
+  #define INSDM_SQUAD_PROMO_PENDING_OFFSET         0x364
+  #define INSDM_SQUAD_NO_CMDR_TIMER_OFFSET         0x36C
   #define INSDM_SQUAD_OBJ_ORDER_OFFSET             0x43C
 #else
+  #define INSDM_SQUAD_PENDING_CMDR_HANDLE_OFFSET   0x34C
+  #define INSDM_SQUAD_PROMO_PENDING_OFFSET         0x350
+  #define INSDM_SQUAD_NO_CMDR_TIMER_OFFSET         0x358
   #define INSDM_SQUAD_OBJ_ORDER_OFFSET             0x428
 #endif
+#define INSDM_INVALID_EHANDLE_INDEX                0xFFFFFFFFu
 
 // ---- CWeaponBallisticBase / CBaseCombatWeapon vtable slots -----------------
 #ifdef _LINUX

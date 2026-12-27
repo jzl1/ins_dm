@@ -47,6 +47,7 @@ const DMWeaponDef *DM_FindWeaponByName(const char *name);
 int                DM_GetWeaponClipSize(int weaponId);
 int                DM_ResolveActiveWeaponClipCap(int activeWeaponId, int fallbackClipCap);
 bool               DM_ShouldGrantSpareClip(int currentSpareClips, int maxSpareClips);
+int                DM_ComputeLoadableRefillReserve(int currentReserve, int maxReserve);
 int                DM_CollectAllowedWeapons(int slot, bool allowExplosives,
                                             const DMWeaponDef **outList, int maxOut);
 const DMWeaponDef *DM_PickWeightedWeapon(int slot, bool allowExplosives,
@@ -60,8 +61,8 @@ void DM_LoadoutOnClientDisconnect(int client);
 // Apply player's DM loadout (strips class weapons and equips chosen primary + secondary)
 void DM_LoadoutApplyToPlayer(int client);
 
-// Refill active weapon magazine on kill (if enabled)
-void DM_LoadoutOnPlayerKill(int attackerClient);
+// Refill active weapon magazine (or RPG-7 launcher) on kill (if enabled)
+void DM_LoadoutOnPlayerKill(int attackerClient, bool isProjectileKill = false);
 
 // Native ShowMenu UI (`!guns` / `guns` / `menuselect`)
 void DM_LoadoutOpenMenu(int client);

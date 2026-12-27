@@ -227,6 +227,8 @@ static int s_off_Player_Health = -1;
 static int s_off_Player_LifeState = -1;
 static int s_off_Player_TeamNum = -1;
 static int s_off_Player_ActiveWeapon = -1;
+static int s_off_Player_MyWeapons = -1;
+static int s_nPlayer_MyWeaponsCount = 0;
 static int s_off_Player_NextAttack = -1;
 static int s_off_Player_Squad = -1;
 static int s_off_Player_Slot = -1;
@@ -336,6 +338,29 @@ static int FindPropInSendTable(SendTable *pTable, const char *propName, int base
         if (prop->GetType() == DPT_DataTable && prop->GetDataTable())
         {
             int sub = FindPropInSendTable(prop->GetDataTable(), propName, baseOffset + prop->GetOffset());
+            if (sub >= 0) return sub;
+        }
+    }
+    return -1;
+}
+
+static int FindArrayInSendTable(SendTable *pTable, const char *propName, int baseOffset, int *outCount)
+{
+    if (!pTable || !propName) return -1;
+    int n = pTable->GetNumProps();
+    for (int i = 0; i < n; i++)
+    {
+        SendProp *prop = pTable->GetProp(i);
+        if (!prop) continue;
+        const char *name = prop->GetName();
+        if (name && strcmp(name, propName) == 0 && prop->GetType() == DPT_DataTable && prop->GetDataTable())
+        {
+            if (outCount) *outCount = prop->GetDataTable()->GetNumProps();
+            return baseOffset + prop->GetOffset();
+        }
+        if (prop->GetType() == DPT_DataTable && prop->GetDataTable())
+        {
+            int sub = FindArrayInSendTable(prop->GetDataTable(), propName, baseOffset + prop->GetOffset(), outCount);
             if (sub >= 0) return sub;
         }
     }
@@ -1270,6 +1295,54 @@ static void WeaponGiveAmmo(CBaseEntity *pWeapon, int ammo)
 #endif
 }
 
+static void WeaponSetAmmo(CBaseEntity *pWeapon, int ammo)
+{
+    if (!pWeapon || ammo < 0) return;
+    void **vt = *(void ***)pWeapon;
+    if (!vt) return;
+#ifdef _LINUX
+    typedef void (*SetFn)(void *, int);
+    SetFn fn = (SetFn)vt[INSDM_VT_WEAPON_SET_AMMO];
+    if (fn) fn(pWeapon, ammo);
+#else
+    typedef void (__thiscall *SetFn)(void *, int);
+    SetFn fn = (SetFn)vt[INSDM_VT_WEAPON_SET_AMMO];
+    if (fn) fn(pWeapon, ammo);
+#endif
+}
+
+static bool WeaponIsReloading(CBaseEntity *pWeapon)
+{
+    if (!pWeapon) return false;
+    void **vt = *(void ***)pWeapon;
+    if (!vt) return false;
+#ifdef _LINUX
+    typedef bool (*ReloadingFn)(void *);
+    ReloadingFn fn = (ReloadingFn)vt[INSDM_VT_WEAPON_IS_RELOADING];
+    return fn ? fn(pWeapon) : false;
+#else
+    typedef bool (__thiscall *ReloadingFn)(void *);
+    ReloadingFn fn = (ReloadingFn)vt[INSDM_VT_WEAPON_IS_RELOADING];
+    return fn ? fn(pWeapon) : false;
+#endif
+}
+
+static void WeaponFinishReload(CBaseEntity *pWeapon)
+{
+    if (!pWeapon) return;
+    void **vt = *(void ***)pWeapon;
+    if (!vt) return;
+#ifdef _LINUX
+    typedef void (*FinishFn)(void *);
+    FinishFn fn = (FinishFn)vt[INSDM_VT_WEAPON_FINISH_RELOAD];
+    if (fn) fn(pWeapon);
+#else
+    typedef void (__thiscall *FinishFn)(void *);
+    FinishFn fn = (FinishFn)vt[INSDM_VT_WEAPON_FINISH_RELOAD];
+    if (fn) fn(pWeapon);
+#endif
+}
+
 int DM_GetWeaponId(CBaseEntity *pWeapon)
 {
     if (!pWeapon) return -1;
@@ -1479,39 +1552,156 @@ void DM_FinishWeaponEquipInstant(CBaseEntity *pPlayer, CBaseEntity *pWeapon)
 #endif
 }
 
-bool DM_RefillActiveWeaponClip(int client, int maxClipFallback)
+static bool RefillLoadableWeapon(int client, edict_t *wpnEd, CBaseEntity *pWpn,
+                                 ServerClass *wpnSc, bool isActive)
+{
+    if (!wpnEd || !pWpn || !wpnSc || !wpnSc->m_pTable) return false;
+    int offLoaded = FindPropInSendTable(wpnSc->m_pTable, "m_bLoaded", 0);
+    int offAmmo = FindPropInSendTable(wpnSc->m_pTable, "m_iAmmoCount", 0);
+    if (offLoaded < 0 || offAmmo < 0) return false;
+
+    bool loadedBefore = (*(unsigned char *)((char *)pWpn + offLoaded) != 0);
+    int reserveBefore = *(int *)((char *)pWpn + offAmmo);
+    bool wasReloading = WeaponIsReloading(pWpn);
+    int targetReserve = DM_ComputeLoadableRefillReserve(reserveBefore, INSDM_MAX_REFILL_LOADABLE_AMMO);
+
+    bool needsLoad = (!loadedBefore || wasReloading);
+    if (needsLoad)
+    {
+        // CWeaponRPGBase::FinishReload() clears m_bInReload/m_bInEmptyReload,
+        // sets m_bLoaded=1, calls StripAmmo(), and updates the "projectile"
+        // worldmodel bodygroup. Immediately restore exact target reserve count.
+        WeaponFinishReload(pWpn);
+        if (targetReserve >= 0)
+            WeaponSetAmmo(pWpn, targetReserve);
+    }
+    else if (targetReserve != reserveBefore && targetReserve >= 0)
+    {
+        WeaponSetAmmo(pWpn, targetReserve);
+    }
+
+    if (isActive && needsLoad && g_pGlobals)
+    {
+        ResolveWeaponTimerOffsetsFromEdict(wpnEd);
+        float now = g_pGlobals->curtime;
+        if (wasReloading)
+        {
+            // Cancel remaining reload lock so the player can fire right away.
+            // Leaving m_flTimeWeaponIdle = now (without calling WeaponIdle()
+            // out-of-band) lets both server and client prediction trigger
+            // WeaponIdle() -> ACT_VM_IDLE in lockstep on the very next tick,
+            // restoring the warhead in the tube.
+            if (s_off_Weapon_NextPrimaryAttack >= 0)
+                *(float *)((char *)pWpn + s_off_Weapon_NextPrimaryAttack) = now;
+            if (s_off_Weapon_NextSecondaryAttack >= 0)
+                *(float *)((char *)pWpn + s_off_Weapon_NextSecondaryAttack) = now;
+            if (s_off_Weapon_NextTertiaryAttack >= 0)
+                *(float *)((char *)pWpn + s_off_Weapon_NextTertiaryAttack) = now;
+            if (s_off_Weapon_TimeIdle >= 0)
+                *(float *)((char *)pWpn + s_off_Weapon_TimeIdle) = now;
+        }
+        else if (s_off_Weapon_TimeIdle >= 0)
+        {
+            // SetIdealActivity only pushes m_flTimeWeaponIdle upward, so after
+            // rpg7_idle (12.5s) a shot leaves m_flTimeWeaponIdle far in the
+            // future and freezes the viewmodel in the empty fire/idle state.
+            // Clamp m_flTimeWeaponIdle to max(now, m_flNextPrimaryAttack) so
+            // both server and client prediction run WeaponIdle() -> loaded idle
+            // as soon as firing recoil ends (or immediately if already done).
+            float nextPrimary = (s_off_Weapon_NextPrimaryAttack >= 0)
+                ? *(float *)((char *)pWpn + s_off_Weapon_NextPrimaryAttack)
+                : now;
+            float targetIdle = (nextPrimary > now) ? nextPrimary : now;
+            *(float *)((char *)pWpn + s_off_Weapon_TimeIdle) = targetIdle;
+        }
+    }
+
+    DM_MarkEdictChanged(wpnEd);
+
+    if (insdm_debug.GetBool())
+        Msg("[ins_dm] Refill on kill (loadable): client=%d wpnId=%d loaded=%d->1 reserve=%d->%d active=%d wasReload=%d\n",
+            client, DM_GetWeaponId(pWpn), loadedBefore ? 1 : 0,
+            reserveBefore, targetReserve, isActive ? 1 : 0, wasReloading ? 1 : 0);
+
+    return true;
+}
+
+static bool ResolveWeaponFromHandle(unsigned int handle, edict_t **outEd,
+                                    CBaseEntity **outEnt, ServerClass **outSc)
+{
+    if (handle == 0xFFFFFFFFu || !g_pEngine) return false;
+    int entIdx = (int)(handle & 0xFFFu);
+    if (entIdx <= 0) return false;
+    edict_t *ed = g_pEngine->PEntityOfEntIndex(entIdx);
+    if (!ed || ed->IsFree()) return false;
+    IServerUnknown *unk = ed->GetUnknown();
+    CBaseEntity *ent = unk ? unk->GetBaseEntity() : NULL;
+    IServerNetworkable *net = ed->GetNetworkable();
+    ServerClass *sc = net ? net->GetServerClass() : NULL;
+    if (!ent || !sc || !sc->m_pTable) return false;
+    *outEd = ed;
+    *outEnt = ent;
+    *outSc = sc;
+    return true;
+}
+
+bool DM_RefillActiveWeaponClip(int client, int maxClipFallback, bool isProjectileKill)
 {
     edict_t *playerEd = DM_GetPlayerEdict(client);
     CBaseEntity *pPlayer = DM_GetBaseEntity(client);
     if (!playerEd || !pPlayer) return false;
 
-    if (s_off_Player_ActiveWeapon < 0)
+    if (s_off_Player_ActiveWeapon < 0 || s_off_Player_MyWeapons < 0)
     {
         IServerNetworkable *pNet = playerEd->GetNetworkable();
         ServerClass *pSc = pNet ? pNet->GetServerClass() : NULL;
         if (pSc && pSc->m_pTable)
-            s_off_Player_ActiveWeapon = FindPropInSendTable(pSc->m_pTable, "m_hActiveWeapon", 0);
+        {
+            if (s_off_Player_ActiveWeapon < 0)
+                s_off_Player_ActiveWeapon = FindPropInSendTable(pSc->m_pTable, "m_hActiveWeapon", 0);
+            if (s_off_Player_MyWeapons < 0)
+                s_off_Player_MyWeapons = FindArrayInSendTable(pSc->m_pTable, "m_hMyWeapons", 0, &s_nPlayer_MyWeaponsCount);
+        }
     }
     if (s_off_Player_ActiveWeapon < 0)
         return false;
 
-    unsigned int handle = *(unsigned int *)((char *)pPlayer + s_off_Player_ActiveWeapon);
-    if (handle == 0xFFFFFFFFu) return false;
-    int wpnEntIdx = (int)(handle & 0xFFFu);
-    edict_t *wpnEd = (wpnEntIdx > 0 && g_pEngine) ? g_pEngine->PEntityOfEntIndex(wpnEntIdx) : NULL;
-    if (!wpnEd || wpnEd->IsFree()) return false;
-    IServerUnknown *wpnUnk = wpnEd->GetUnknown();
-    CBaseEntity *pWpn = wpnUnk ? wpnUnk->GetBaseEntity() : NULL;
-    if (!pWpn) return false;
+    unsigned int activeHandle = *(unsigned int *)((char *)pPlayer + s_off_Player_ActiveWeapon);
+    edict_t *wpnEd = NULL;
+    CBaseEntity *pWpn = NULL;
+    ServerClass *wpnSc = NULL;
+    bool hasActive = ResolveWeaponFromHandle(activeHandle, &wpnEd, &pWpn, &wpnSc);
 
-    // Resolve ballistic weapon SendProps directly from the active weapon's
-    // concrete ServerClass (live entities never have abstract ServerClass name
-    // "CWeaponBallisticBase"). Non-ballistic weapons (knife, grenades, RPG-7)
-    // lack m_iClip and exit cleanly without touching memory.
-    IServerNetworkable *wpnNet = wpnEd->GetNetworkable();
-    ServerClass *wpnSc = wpnNet ? wpnNet->GetServerClass() : NULL;
-    if (!wpnSc || !wpnSc->m_pTable) return false;
+    // 1. Loadable weapons (CWeaponLoadableBase / RPG-7) when actively held.
+    if (hasActive && RefillLoadableWeapon(client, wpnEd, pWpn, wpnSc, true))
+        return true;
 
+    // 2. Projectile kill (e.g. RPG-7 rocket) while the player swapped to another
+    //    weapon in flight: refill their carried unloaded RPG-7 instead.
+    if (isProjectileKill && s_off_Player_MyWeapons >= 0 && s_nPlayer_MyWeaponsCount > 0)
+    {
+        int slots = s_nPlayer_MyWeaponsCount;
+        if (slots > 16) slots = 16;
+        for (int s = 0; s < slots; s++)
+        {
+            unsigned int h = *(unsigned int *)((char *)pPlayer + s_off_Player_MyWeapons + s * (int)sizeof(unsigned int));
+            if (h == 0xFFFFFFFFu || h == activeHandle) continue;
+            edict_t *cEd = NULL;
+            CBaseEntity *cWpn = NULL;
+            ServerClass *cSc = NULL;
+            if (!ResolveWeaponFromHandle(h, &cEd, &cWpn, &cSc)) continue;
+            int offLoaded = FindPropInSendTable(cSc->m_pTable, "m_bLoaded", 0);
+            int offAmmo = FindPropInSendTable(cSc->m_pTable, "m_iAmmoCount", 0);
+            if (offLoaded >= 0 && offAmmo >= 0 && *(unsigned char *)((char *)cWpn + offLoaded) == 0)
+                return RefillLoadableWeapon(client, cEd, cWpn, cSc, false);
+        }
+    }
+
+    if (!hasActive) return false;
+
+    // 3. Ballistic magazine weapons (CWeaponBallisticBase): resolve SendProps
+    //    directly from the active weapon's concrete ServerClass. Non-ballistic
+    //    weapons (knife, grenades) lack m_iClip and exit cleanly.
     int offClip = FindPropInSendTable(wpnSc->m_pTable, "m_iClip", 0);
     if (offClip < 0) return false;
 

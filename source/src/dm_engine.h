@@ -92,7 +92,7 @@ CBaseEntity *DM_PlayerCreateWeapon(CBaseEntity *pPlayer, int weaponId, int clips
 bool         DM_PlayerSwitchWeapon(CBaseEntity *pPlayer, CBaseEntity *pWeapon);
 void         DM_WeaponPreChamber(CBaseEntity *pWeapon);
 void         DM_FinishWeaponEquipInstant(CBaseEntity *pPlayer, CBaseEntity *pWeapon);
-bool         DM_RefillActiveWeaponClip(int client, int maxClipFallback);
+bool         DM_RefillActiveWeaponClip(int client, int maxClipFallback, bool isProjectileKill = false);
 int          DM_GetWeaponId(CBaseEntity *pWeapon);
 
 // ---- UserMessages (resolved dynamically via IServerGameDLL) ----------------

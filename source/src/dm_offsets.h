@@ -127,6 +127,8 @@
   #define INSDM_VT_WEAPON_SET_AMMO                 190
   #define INSDM_VT_WEAPON_REMOVE_CLIPS             191
   #define INSDM_VT_WEAPON_IDLE                     201
+  #define INSDM_VT_WEAPON_FINISH_RELOAD            228
+  #define INSDM_VT_WEAPON_IS_RELOADING             235
   #define INSDM_VT_WEAPON_ON_DEPLOY_READY          241
 #else
   #define INSDM_VT_WEAPON_GET_WEAPON_ID            179
@@ -137,12 +139,19 @@
   #define INSDM_VT_WEAPON_SET_AMMO                 189
   #define INSDM_VT_WEAPON_REMOVE_CLIPS             190
   #define INSDM_VT_WEAPON_IDLE                     200
+  #define INSDM_VT_WEAPON_FINISH_RELOAD            227
+  #define INSDM_VT_WEAPON_IS_RELOADING             234
   #define INSDM_VT_WEAPON_ON_DEPLOY_READY          240
 #endif
 
 // DT_LocalBallisticWeaponData's "carray" SendProp array has a hard 15-element
 // limit while SendProxyArrayLength_ClipArray returns m_Clips.Count() unclamped.
 #define INSDM_MAX_REFILL_SPARE_CLIPS               12
+
+// DT_LocalAmmoWeaponData's "m_iAmmoCount" is networked as SendPropInt with
+// nBits=3, flags=0 (3-bit signed integer: valid positive range is 0..3).
+// Exceeding 3 wraps negative on the client HUD/prediction.
+#define INSDM_MAX_REFILL_LOADABLE_AMMO             3
 
 // ---- CINSRules / CRunningMode field offsets --------------------------------
 // Verified in server_i486.i64 (CINSRules::GetMode @ 0x409a40, CurrentMode @ 0x409a90,

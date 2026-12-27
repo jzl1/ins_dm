@@ -130,6 +130,14 @@ bool DM_ShouldGrantSpareClip(int currentSpareClips, int maxSpareClips)
     return currentSpareClips >= 0 && maxSpareClips > 0 && currentSpareClips < maxSpareClips;
 }
 
+int DM_ComputeLoadableRefillReserve(int currentReserve, int maxReserve)
+{
+    if (currentReserve < 0) return currentReserve;
+    if (maxReserve > 0 && currentReserve < maxReserve)
+        return currentReserve + 1;
+    return currentReserve;
+}
+
 int DM_CollectAllowedWeapons(int slot, bool allowExplosives,
                              const DMWeaponDef **outList, int maxOut)
 {
@@ -312,7 +320,7 @@ void DM_LoadoutApplyToPlayer(int client)
             client, pri ? pri->shortName : "none", sec ? sec->shortName : "none");
 }
 
-void DM_LoadoutOnPlayerKill(int attackerClient)
+void DM_LoadoutOnPlayerKill(int attackerClient, bool isProjectileKill)
 {
     if (!insdm_refill_on_kill.GetBool()) return;
     if (attackerClient < 1 || attackerClient > INSDM_MAX_PLAYERS) return;
@@ -320,7 +328,7 @@ void DM_LoadoutOnPlayerKill(int attackerClient)
 
     EnsureDefaultLoadout(attackerClient);
     int clipCap = DM_GetWeaponClipSize(s_loadouts[attackerClient].primaryId);
-    DM_RefillActiveWeaponClip(attackerClient, clipCap);
+    DM_RefillActiveWeaponClip(attackerClient, clipCap, isProjectileKill);
 }
 
 // ---- Native ShowMenu UI (!guns) --------------------------------------------

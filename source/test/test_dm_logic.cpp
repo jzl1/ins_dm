@@ -363,6 +363,14 @@ static void TestRefillOnKillLogic()
     CHECK(!DM_ShouldGrantSpareClip(12, INSDM_MAX_REFILL_SPARE_CLIPS), "12 spare clips hits cap");
     CHECK(!DM_ShouldGrantSpareClip(15, INSDM_MAX_REFILL_SPARE_CLIPS), "15 spare clips never overflows carray");
     CHECK(!DM_ShouldGrantSpareClip(-1, INSDM_MAX_REFILL_SPARE_CLIPS), "negative/error count does not grant");
+
+    // Loadable launcher (RPG-7) reserve ammo refill (3-bit signed m_iAmmoCount cap = 3)
+    CHECK(DM_ComputeLoadableRefillReserve(0, INSDM_MAX_REFILL_LOADABLE_AMMO) == 1, "RPG 0 reserve grants +1 -> 1");
+    CHECK(DM_ComputeLoadableRefillReserve(1, INSDM_MAX_REFILL_LOADABLE_AMMO) == 2, "RPG 1 reserve grants +1 -> 2");
+    CHECK(DM_ComputeLoadableRefillReserve(2, INSDM_MAX_REFILL_LOADABLE_AMMO) == 3, "RPG 2 reserve grants +1 -> 3");
+    CHECK(DM_ComputeLoadableRefillReserve(3, INSDM_MAX_REFILL_LOADABLE_AMMO) == 3, "RPG 3 reserve stays capped at 3 (3-bit signed limit)");
+    CHECK(DM_ComputeLoadableRefillReserve(4, INSDM_MAX_REFILL_LOADABLE_AMMO) == 4, "RPG above-cap reserve is not incremented");
+    CHECK(DM_ComputeLoadableRefillReserve(-1, INSDM_MAX_REFILL_LOADABLE_AMMO) == -1, "RPG negative/error reserve untouched");
 }
 
 int main()

@@ -986,7 +986,11 @@ public:
             DM_MatchOnPlayerDeath(attacker, victim);
 
             if (wasLive && attacker >= 1 && attacker <= INSDM_MAX_PLAYERS && attacker != victim)
-                DM_LoadoutOnPlayerKill(attacker);
+            {
+                const char *killWpn = event->GetString("weapon");
+                bool isProjectileKill = (killWpn && strcmp(killWpn, "world") == 0);
+                DM_LoadoutOnPlayerKill(attacker, isProjectileKill);
+            }
 
             if (victim >= 1 && victim <= INSDM_MAX_PLAYERS && !DM_MatchIsEnded())
                 DM_SchedulePlayerRespawn(victim, insdm_respawn_delay.GetFloat());

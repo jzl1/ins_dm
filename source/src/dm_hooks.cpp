@@ -164,6 +164,7 @@ static float s_flSpawnProtUntil[INSDM_MAX_PLAYERS + 1];
 static bool  s_bSpawnProtVisualActive[INSDM_MAX_PLAYERS + 1];
 static float s_flRespawnAt[INSDM_MAX_PLAYERS + 1];
 static float s_flWaveFallbackAt[INSDM_MAX_PLAYERS + 1];
+static bool  s_bImmediateDeploy[INSDM_MAX_PLAYERS + 1];
 static bool  s_bBarriersCleared = false;
 static int   s_nLastBarrierModeIdx = -1;
 static float s_flNextBarrierWatchdog = 0.0f;
@@ -774,19 +775,30 @@ void DM_SchedulePlayerRespawn(int client, float delaySec)
 {
     if (client < 1 || client > INSDM_MAX_PLAYERS || !g_pGlobals) return;
     if (delaySec < 0.1f) delaySec = 0.1f;
+    s_bImmediateDeploy[client] = false;
     s_flRespawnAt[client] = g_pGlobals->curtime + delaySec;
+    s_flWaveFallbackAt[client] = 0.0f;
+}
+
+void DM_ScheduleImmediateDeploy(int client)
+{
+    if (client < 1 || client > INSDM_MAX_PLAYERS) return;
+    s_bImmediateDeploy[client] = true;
+    s_flRespawnAt[client] = 0.0f;
     s_flWaveFallbackAt[client] = 0.0f;
 }
 
 void DM_CancelPlayerRespawn(int client)
 {
     if (client < 1 || client > INSDM_MAX_PLAYERS) return;
+    s_bImmediateDeploy[client] = false;
     s_flRespawnAt[client] = 0.0f;
     s_flWaveFallbackAt[client] = 0.0f;
 }
 
 void DM_ClearAllRespawns()
 {
+    memset(s_bImmediateDeploy, 0, sizeof(s_bImmediateDeploy));
     memset(s_flRespawnAt, 0, sizeof(s_flRespawnAt));
     memset(s_flWaveFallbackAt, 0, sizeof(s_flWaveFallbackAt));
 }
@@ -800,6 +812,7 @@ void DM_TickRespawns(bool allowRespawns)
     {
         if (!DM_IsClientInGame(i))
         {
+            s_bImmediateDeploy[i] = false;
             s_flRespawnAt[i] = 0.0f;
             s_flWaveFallbackAt[i] = 0.0f;
             continue;
@@ -808,6 +821,7 @@ void DM_TickRespawns(bool allowRespawns)
         int team = DM_GetPlayerTeam(i);
         if (team != INS_TEAM_ONE && team != INS_TEAM_TWO)
         {
+            s_bImmediateDeploy[i] = false;
             s_flRespawnAt[i] = 0.0f;
             s_flWaveFallbackAt[i] = 0.0f;
             continue;
@@ -815,9 +829,24 @@ void DM_TickRespawns(bool allowRespawns)
 
         if (DM_IsPlayerAlive(i))
         {
+            s_bImmediateDeploy[i] = false;
             s_flRespawnAt[i] = 0.0f;
             s_flWaveFallbackAt[i] = 0.0f;
             continue;
+        }
+
+        if (s_bImmediateDeploy[i])
+        {
+            if (DM_PlayerHasSquadSlot(i) && DM_IsRunningModeActive())
+            {
+                s_bImmediateDeploy[i] = false;
+                s_flRespawnAt[i] = now;
+                s_flWaveFallbackAt[i] = 0.0f;
+            }
+            else
+            {
+                continue;
+            }
         }
 
         // If player is dead on a play team with a squad slot and no timer yet

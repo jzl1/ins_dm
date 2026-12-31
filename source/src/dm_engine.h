@@ -107,10 +107,12 @@ void DM_SendHudMsg(int clientOrZeroForAll, int channel,
                    float fadeIn, float fadeOut, float holdTime,
                    const char *msg);
 void DM_SendShowMenu(int client, int validSlotsMask, int displayTimeSec, bool needMore, const char *text);
+void DM_SendVGUIMenu(int client, const char *panelName, bool show);
 void DM_SendClearObjOrder(int clientOrZeroForAll);
 void DM_SendClearPlayerStatus(int clientOrZeroForAll);
 
 // ---- Server ConVar save/override/restore -----------------------------------
+int  DM_GetConVarInt(const char *name, int defaultVal);
 void DM_SetSavedConVarInt(const char *name, int value);
 void DM_RestoreAllSavedConVars();
 void DM_GetGameDir(char *out, size_t outSize);

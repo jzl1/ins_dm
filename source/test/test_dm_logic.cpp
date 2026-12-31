@@ -423,6 +423,84 @@ static void TestRefillOnKillLogic()
     CHECK(DM_ComputeLoadableRefillReserve(-1, INSDM_MAX_REFILL_LOADABLE_AMMO) == -1, "RPG negative/error reserve untouched");
 }
 
+static void TestTeamMenuSkipAndAutoSlotLogic()
+{
+    // Role ID picker always returns a valid encoded (squad in 0..1, slot in 0..7)
+    for (unsigned int r = 0; r < 64; r++)
+    {
+        int enc = DM_PickRandomRoleId(r);
+        int squad = (enc & 3) - 1;
+        int slot = ((enc >> 2) & 0xF) - 1;
+        CHECK(squad >= 0 && squad <= 1 && slot >= 0 && slot <= 7,
+              "DM_PickRandomRoleId yields valid SquadData_t encoding");
+    }
+
+    // Auto-slot team arg mapping (0 = Team 1, 1 = Team 2; never 2 = AutoAssign)
+    CHECK(DM_AutoSlotTeamArg(0, 0) == 0, "equal counts pick Team 1 (arg 0)");
+    CHECK(DM_AutoSlotTeamArg(2, 5) == 0, "smaller Team 1 picks Team 1 (arg 0)");
+    CHECK(DM_AutoSlotTeamArg(5, 2) == 1, "smaller Team 2 picks Team 2 (arg 1)");
+
+    // Feature off or DM mode off -> passthrough
+    DMTeamMenuDecision d = DM_DecideTeamMenuAction(DM_MODE_OFF, true, -1, INS_TEAM_UNASSIGNED, false, 0, 0, false, 0);
+    CHECK(d.action == DMTEAM_PASSTHROUGH, "DM_MODE_OFF passes pteamsetup through");
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, false, -1, INS_TEAM_UNASSIGNED, false, 0, 0, false, 0);
+    CHECK(d.action == DMTEAM_PASSTHROUGH, "skip_class_menu=0 passes pteamsetup through");
+
+    // Spectate (+3) and positive pteamsetup args pass through untouched
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, true, 3, INS_TEAM_UNASSIGNED, false, 0, 0, false, 0);
+    CHECK(d.action == DMTEAM_PASSTHROUGH, "pteamsetup 3 (spectate) passes through");
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, true, 0, INS_TEAM_UNASSIGNED, false, 0, 0, false, 0);
+    CHECK(d.action == DMTEAM_PASSTHROUGH, "positive pteamsetup 0 passes through");
+    d = DM_DecideTeamMenuAction(DM_MODE_FFA, true, 1, INS_TEAM_UNASSIGNED, false, 0, 0, false, 0);
+    CHECK(d.action == DMTEAM_PASSTHROUGH, "positive pteamsetup 1 passes through");
+
+    // Fresh joiner (Unassigned) picking Team 1 in TDM -> full setup + immediate deploy, no FFA fallback
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, true, -1, INS_TEAM_UNASSIGNED, false, 3, 3, false, 0);
+    CHECK(d.action == DMTEAM_FULL_SETUP && d.desiredTeam == INS_TEAM_ONE && d.setupTeamArg == 0 &&
+          d.immediateDeploy && !d.allowFfaFallback,
+          "TDM unassigned -> Team 1 full setup + immediate deploy");
+
+    // Fresh joiner (Spectator) picking Team 2 in FFA -> full setup + immediate deploy + FFA fallback
+    d = DM_DecideTeamMenuAction(DM_MODE_FFA, true, -2, INS_TEAM_SPECTATOR, false, 4, 4, false, 0);
+    CHECK(d.action == DMTEAM_FULL_SETUP && d.desiredTeam == INS_TEAM_TWO && d.setupTeamArg == 1 &&
+          d.immediateDeploy && d.allowFfaFallback,
+          "FFA spectator -> Team 2 full setup + immediate deploy + FFA fallback");
+
+    // Mid-match team switch (Team 1 -> Team 2) in TDM & FFA -> no immediate deploy (respects respawn_delay)
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, true, -2, INS_TEAM_ONE, true, 4, 4, false, 0);
+    CHECK(d.action == DMTEAM_FULL_SETUP && d.desiredTeam == INS_TEAM_TWO && d.setupTeamArg == 1 &&
+          !d.immediateDeploy && !d.allowFfaFallback,
+          "TDM mid-match Team 1 -> Team 2 uses respawn_delay (no immediate deploy)");
+    d = DM_DecideTeamMenuAction(DM_MODE_FFA, true, -1, INS_TEAM_TWO, true, 4, 4, false, 0);
+    CHECK(d.action == DMTEAM_FULL_SETUP && d.desiredTeam == INS_TEAM_ONE && d.setupTeamArg == 0 &&
+          !d.immediateDeploy && !d.allowFfaFallback,
+          "FFA mid-match Team 2 -> Team 1 uses respawn_delay and does not bounce back to old team");
+
+    // Clicking your own current team when already slotted -> close menu only
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, true, -1, INS_TEAM_ONE, true, 5, 1, true, 1);
+    CHECK(d.action == DMTEAM_CLOSE_ONLY && !d.immediateDeploy,
+          "clicking own team while slotted closes menu without disturbing player");
+
+    // Clicking your own current team when NOT yet slotted -> assign slot only + immediate deploy
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, true, -2, INS_TEAM_TWO, false, 1, 5, true, 1);
+    CHECK(d.action == DMTEAM_ASSIGN_SLOT_ONLY && d.immediateDeploy,
+          "clicking own team while unslotted assigns random slot + immediate deploy");
+
+    // mp_forceautoassign blocks joining the larger team, allows equal/smaller team
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, true, -1, INS_TEAM_UNASSIGNED, false, 4, 3, true, 0);
+    CHECK(d.action == DMTEAM_BLOCK_KEEP_MENU, "mp_forceautoassign blocks larger Team 1");
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, true, -2, INS_TEAM_UNASSIGNED, false, 4, 3, true, 0);
+    CHECK(d.action == DMTEAM_FULL_SETUP && d.desiredTeam == INS_TEAM_TWO,
+          "mp_forceautoassign allows smaller Team 2");
+
+    // mp_limitteams blocks joining when (desired - other) >= limitTeams
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, true, -1, INS_TEAM_UNASSIGNED, false, 4, 2, false, 2);
+    CHECK(d.action == DMTEAM_BLOCK_KEEP_MENU, "mp_limitteams=2 blocks 4v2 -> Team 1");
+    d = DM_DecideTeamMenuAction(DM_MODE_TDM, true, -1, INS_TEAM_UNASSIGNED, false, 3, 2, false, 2);
+    CHECK(d.action == DMTEAM_FULL_SETUP && d.desiredTeam == INS_TEAM_ONE,
+          "mp_limitteams=2 allows 3v2 -> Team 1");
+}
+
 int main()
 {
     printf("Running ins_dm native unit tests...\n");
@@ -437,6 +515,7 @@ int main()
     TestReinforcementTimerSuppression();
     TestCommanderPromoSuppression();
     TestRefillOnKillLogic();
+    TestTeamMenuSkipAndAutoSlotLogic();
     printf("Result: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

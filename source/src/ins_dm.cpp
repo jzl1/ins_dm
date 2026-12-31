@@ -56,8 +56,9 @@ CfgVar insdm_warmup_time("warmup_time", "0", "Warmup duration in seconds before 
 CfgVar insdm_intermission_time("intermission_time", "8", "End-of-match summary delay before map change (seconds)");
 CfgVar insdm_allow_explosives("allow_explosives", "0", "Allow M203/RPG-7/grenades in DM loadouts (1=on, 0=off)");
 CfgVar insdm_refill_on_kill("refill_on_kill", "1", "Refill active weapon magazine and grant 1 mag on kill (1=on, 0=off)");
+CfgVar insdm_skip_class_menu("skip_class_menu", "1", "Skip class selection menu after picking a team and deploy into a random slot (1=on, 0=off)");
 CfgVar insdm_auto_slot("auto_slot", "1", "Auto-assign unassigned human joiners into a team & squad slot (1=on, 0=off)");
-CfgVar insdm_auto_slot_delay("auto_slot_delay", "3.0", "Seconds before auto-slotting an unassigned joiner");
+CfgVar insdm_auto_slot_delay("auto_slot_delay", "10.0", "Seconds before auto-slotting an unassigned joiner");
 CfgVar insdm_instant_weapon_swap("instant_weapon_swap", "1", "Allow immediate weapon swap when choosing from !guns (0=next spawn or while protected)");
 CfgVar insdm_fast_equip("fast_equip", "1", "Skip weapon equip/cocking animation on spawn and !guns swap (1=on, 0=off)");
 CfgVar insdm_bot_random_loadout("bot_random_loadout", "1", "Bot DM weapon loadout: 0=team default AK/M4, 1=weighted random per spawn, 2=weighted random per bot");
@@ -228,6 +229,7 @@ static void SyncModeTransition(bool announce)
     DM_ApplyModeConVars(mode);
     DM_ClearAllSpawnProtection();
     DM_ClearAllRespawns();
+    DM_LoadoutClearPendingTeamPicks();
     DM_MatchReset(mode, announce);
 
     if (mode != DM_MODE_OFF)
@@ -843,7 +845,8 @@ public:
                 DM_SendClearObjOrder(i);
         }
 
-        // Auto-slot idle joiners, expire spawn-protection transparency, process respawns, and tick match/HUD/cleanup
+        // Process team-menu skip completions, auto-slot idle joiners, spawn protection, respawns, and match/HUD/cleanup
+        DM_LoadoutTickTeamSetup();
         DM_LoadoutTickAutoSlot();
         DM_TickSpawnProtection();
         DM_TickRespawns(!DM_MatchIsEnded());
@@ -916,6 +919,15 @@ public:
 
         const char *cmd = g_pEngine->Cmd_Argv(0);
         if (!cmd || !cmd[0]) return PLUGIN_CONTINUE;
+
+        // Built-in team menu (`CAllegiance`) selection -> skip class selection and deploy into random slot
+        if (_stricmp(cmd, "pteamsetup") == 0 && g_pEngine->Cmd_Argc() == 2)
+        {
+            int arg = atoi(g_pEngine->Cmd_Argv(1));
+            if (DM_LoadoutHandleTeamSetup(client, arg))
+                return PLUGIN_STOP;
+            return PLUGIN_CONTINUE;
+        }
 
         // Native ShowMenu response
         if (_stricmp(cmd, "menuselect") == 0 && g_pEngine->Cmd_Argc() >= 2)

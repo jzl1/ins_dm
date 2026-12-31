@@ -40,6 +40,24 @@ enum DMMenuState
     DMMENU_SECONDARY = 3
 };
 
+enum DMTeamMenuAction
+{
+    DMTEAM_PASSTHROUGH = 0,      // Let engine handle normally (spectate, feature off, positive arg)
+    DMTEAM_BLOCK_KEEP_MENU = 1,  // Intercept & leave changeteam open (mp_forceautoassign / mp_limitteams)
+    DMTEAM_CLOSE_ONLY = 2,       // Already on desired team with slot: close changeteam without disturbing
+    DMTEAM_ASSIGN_SLOT_ONLY = 3, // Already on desired team without slot: psquadsetup + immediate deploy
+    DMTEAM_FULL_SETUP = 4        // Switch/join desired team + random slot via pfullsetup
+};
+
+struct DMTeamMenuDecision
+{
+    DMTeamMenuAction action;
+    int              desiredTeam;
+    int              setupTeamArg;     // 0 = Team 1, 1 = Team 2 (for pfullsetup)
+    bool             immediateDeploy;  // true on initial join / unslotted, false on mid-match switch
+    bool             allowFfaFallback; // true in FFA on initial join to spill over if chosen team is full
+};
+
 // Pure testable catalog & lookup helpers
 const DMWeaponDef *DM_GetWeaponCatalog(int *outCount);
 const DMWeaponDef *DM_FindWeaponById(int weaponId);
@@ -53,8 +71,22 @@ int                DM_CollectAllowedWeapons(int slot, bool allowExplosives,
 const DMWeaponDef *DM_PickWeightedWeapon(int slot, bool allowExplosives,
                                          unsigned int randVal);
 
+// Pure testable team-menu skip & auto-slot helpers
+int                DM_PickRandomRoleId(unsigned int randVal);
+int                DM_AutoSlotTeamArg(int team1Count, int team2Count);
+DMTeamMenuDecision DM_DecideTeamMenuAction(int mode,
+                                           bool skipClassMenu,
+                                           int pteamArg,
+                                           int currentTeam,
+                                           bool hasSquadSlot,
+                                           int team1Count,
+                                           int team2Count,
+                                           bool forceAutoAssign,
+                                           int limitTeams);
+
 #ifndef TESTING_NATIVE
 void DM_LoadoutResetAll();
+void DM_LoadoutClearPendingTeamPicks();
 void DM_LoadoutOnClientConnect(int client);
 void DM_LoadoutOnClientDisconnect(int client);
 
@@ -67,6 +99,10 @@ void DM_LoadoutOnPlayerKill(int attackerClient, bool isProjectileKill = false);
 // Native ShowMenu UI (`!guns` / `guns` / `menuselect`)
 void DM_LoadoutOpenMenu(int client);
 bool DM_LoadoutHandleMenuSelect(int client, int key); // returns true if consumed
+
+// Built-in team menu (`pteamsetup -1/-2`) interception to skip class selection
+bool DM_LoadoutHandleTeamSetup(int client, int pteamArg); // returns true if consumed
+void DM_LoadoutTickTeamSetup();
 
 // External / scriptable command: `ins_dm loadout <userid> <primary> [secondary]`
 bool DM_LoadoutSetByCommand(int userid, const char *primaryName, const char *secondaryName,

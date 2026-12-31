@@ -18,8 +18,10 @@
 #include "dm_hooks.h"
 #include "cfgvar.h"
 
+extern CfgVar insdm_mode;
 extern CfgVar insdm_allow_explosives;
 extern CfgVar insdm_refill_on_kill;
+extern CfgVar insdm_skip_class_menu;
 extern CfgVar insdm_auto_slot;
 extern CfgVar insdm_auto_slot_delay;
 extern CfgVar insdm_instant_weapon_swap;
@@ -181,23 +183,113 @@ const DMWeaponDef *DM_PickWeightedWeapon(int slot, bool allowExplosives,
     return list[n - 1];
 }
 
+// Same 16 sparse role IDs emitted by stock USMC/Iraqi menus
+// (SquadData_t::ParseEncodedInfo: squad = (v & 3) - 1, slot = ((v >> 2) & 0xF) - 1)
+static const int s_roleIds[16] = {
+    9, 13, 25, 29, 10, 5, 21, 6,
+    22, 17, 33, 18, 34, 26, 14, 30
+};
+
+int DM_PickRandomRoleId(unsigned int randVal)
+{
+    return s_roleIds[randVal % 16u];
+}
+
+int DM_AutoSlotTeamArg(int team1Count, int team2Count)
+{
+    // Verified in CINSRules::SetupPlayerTeam: 0 -> Team 1, 1 -> Team 2, 2 -> AutoAssign
+    return (team1Count <= team2Count) ? 0 : 1;
+}
+
+DMTeamMenuDecision DM_DecideTeamMenuAction(int mode,
+                                           bool skipClassMenu,
+                                           int pteamArg,
+                                           int currentTeam,
+                                           bool hasSquadSlot,
+                                           int team1Count,
+                                           int team2Count,
+                                           bool forceAutoAssign,
+                                           int limitTeams)
+{
+    DMTeamMenuDecision d;
+    d.action = DMTEAM_PASSTHROUGH;
+    d.desiredTeam = INS_TEAM_UNASSIGNED;
+    d.setupTeamArg = 0;
+    d.immediateDeploy = false;
+    d.allowFfaFallback = false;
+
+    if (mode == DM_MODE_OFF || !skipClassMenu)
+        return d;
+
+    // Built-in CAllegiance team menu sends -1 (Team 1) or -2 (Team 2);
+    // Spectate sends +3 and must pass through untouched.
+    if (pteamArg != -1 && pteamArg != -2)
+        return d;
+
+    int desiredTeam = -pteamArg;
+    d.desiredTeam = desiredTeam;
+    d.setupTeamArg = (desiredTeam == INS_TEAM_ONE) ? 0 : 1;
+
+    if (currentTeam == desiredTeam)
+    {
+        if (hasSquadSlot)
+        {
+            d.action = DMTEAM_CLOSE_ONLY;
+        }
+        else
+        {
+            d.action = DMTEAM_ASSIGN_SLOT_ONLY;
+            d.immediateDeploy = true;
+        }
+        return d;
+    }
+
+    int desiredCount = (desiredTeam == INS_TEAM_ONE) ? team1Count : team2Count;
+    int otherCount   = (desiredTeam == INS_TEAM_ONE) ? team2Count : team1Count;
+    bool wasOnPlayTeam = (currentTeam == INS_TEAM_ONE || currentTeam == INS_TEAM_TWO);
+
+    // Match stock SetupPlayerTeam(-n) mp_forceautoassign and ValidJoinTeam mp_limitteams checks
+    if (forceAutoAssign && desiredCount > otherCount)
+    {
+        d.action = DMTEAM_BLOCK_KEEP_MENU;
+        return d;
+    }
+    if (limitTeams > 0 && (desiredCount - otherCount) >= limitTeams)
+    {
+        d.action = DMTEAM_BLOCK_KEEP_MENU;
+        return d;
+    }
+
+    d.action = DMTEAM_FULL_SETUP;
+    d.immediateDeploy = !wasOnPlayTeam;
+    d.allowFfaFallback = (mode == DM_MODE_FFA && !wasOnPlayTeam);
+    return d;
+}
+
 // ============================================================================
 // Engine-integrated loadout state, native ShowMenu, auto-slot, kill refill
 // ============================================================================
 #ifndef TESTING_NATIVE
 
-static DMPlayerLoadout s_loadouts[INSDM_MAX_PLAYERS + 1];
-static int             s_menuState[INSDM_MAX_PLAYERS + 1];
-static int             s_menuPage[INSDM_MAX_PLAYERS + 1];
-static float           s_clientJoinTime[INSDM_MAX_PLAYERS + 1];
-static float           s_nextAutoSlotTry[INSDM_MAX_PLAYERS + 1];
-static int             s_autoSlotStep[INSDM_MAX_PLAYERS + 1];
-
-// Same 16 sparse role IDs emitted by stock USMC/Iraqi menus (verified in insbots)
-static const int s_roleIds[16] = {
-    9, 13, 25, 29, 10, 5, 21, 6,
-    22, 17, 33, 18, 34, 26, 14, 30
+struct DMPendingTeamPick
+{
+    bool  active;
+    int   desiredTeam;
+    bool  immediateDeploy;
+    bool  allowFfaFallback;
+    bool  triedFallback;
+    float issuedAt;
+    float fallbackAt;
+    float expireAt;
 };
+
+static DMPlayerLoadout   s_loadouts[INSDM_MAX_PLAYERS + 1];
+static int               s_menuState[INSDM_MAX_PLAYERS + 1];
+static int               s_menuPage[INSDM_MAX_PLAYERS + 1];
+static float             s_clientJoinTime[INSDM_MAX_PLAYERS + 1];
+static float             s_nextAutoSlotTry[INSDM_MAX_PLAYERS + 1];
+static int               s_autoSlotStep[INSDM_MAX_PLAYERS + 1];
+static DMPendingTeamPick s_pendingTeamPick[INSDM_MAX_PLAYERS + 1];
 
 static void EnsureDefaultLoadout(int client)
 {
@@ -227,6 +319,12 @@ void DM_LoadoutResetAll()
     memset(s_clientJoinTime, 0, sizeof(s_clientJoinTime));
     memset(s_nextAutoSlotTry, 0, sizeof(s_nextAutoSlotTry));
     memset(s_autoSlotStep, 0, sizeof(s_autoSlotStep));
+    memset(s_pendingTeamPick, 0, sizeof(s_pendingTeamPick));
+}
+
+void DM_LoadoutClearPendingTeamPicks()
+{
+    memset(s_pendingTeamPick, 0, sizeof(s_pendingTeamPick));
 }
 
 void DM_LoadoutOnClientConnect(int client)
@@ -239,6 +337,7 @@ void DM_LoadoutOnClientConnect(int client)
     s_clientJoinTime[client] = g_pGlobals ? g_pGlobals->curtime : 0.0f;
     s_nextAutoSlotTry[client] = 0.0f;
     s_autoSlotStep[client] = 0;
+    memset(&s_pendingTeamPick[client], 0, sizeof(s_pendingTeamPick[client]));
 }
 
 void DM_LoadoutOnClientDisconnect(int client)
@@ -251,6 +350,7 @@ void DM_LoadoutOnClientDisconnect(int client)
     s_clientJoinTime[client] = 0.0f;
     s_nextAutoSlotTry[client] = 0.0f;
     s_autoSlotStep[client] = 0;
+    memset(&s_pendingTeamPick[client], 0, sizeof(s_pendingTeamPick[client]));
 }
 
 static void RollBotWeightedLoadout(int client)
@@ -586,6 +686,142 @@ bool DM_LoadoutSetByCommand(int userid, const char *primaryName, const char *sec
     return true;
 }
 
+// ---- Built-in team menu skip (`pteamsetup -1/-2`) & immediate deploy -------
+bool DM_LoadoutHandleTeamSetup(int client, int pteamArg)
+{
+    if (client < 1 || client > INSDM_MAX_PLAYERS || !g_pGlobals || !g_pHelpers)
+        return false;
+    if (!DM_IsClientInGame(client) || DM_IsClientBot(client))
+        return false;
+
+    int mode = insdm_mode.GetInt();
+    int curTeam = DM_GetPlayerTeam(client);
+    bool hasSlot = DM_PlayerHasSquadSlot(client);
+    int c1 = DM_GetTeamPlayerCount(INS_TEAM_ONE);
+    int c2 = DM_GetTeamPlayerCount(INS_TEAM_TWO);
+    bool forceAuto = (DM_GetConVarInt("mp_forceautoassign", 0) != 0);
+    int limitTeams = DM_GetConVarInt("mp_limitteams", 0);
+
+    DMTeamMenuDecision dec = DM_DecideTeamMenuAction(
+        mode, insdm_skip_class_menu.GetBool(), pteamArg,
+        curTeam, hasSlot, c1, c2, forceAuto, limitTeams);
+
+    if (dec.action == DMTEAM_PASSTHROUGH)
+        return false;
+
+    if (dec.action == DMTEAM_BLOCK_KEEP_MENU)
+        return true;
+
+    if (dec.action == DMTEAM_CLOSE_ONLY)
+    {
+        s_pendingTeamPick[client].active = false;
+        DM_SendVGUIMenu(client, "changeteam", false);
+        return true;
+    }
+
+    edict_t *ed = DM_GetPlayerEdict(client);
+    if (!ed)
+        return false;
+
+    float now = g_pGlobals->curtime;
+    if (s_pendingTeamPick[client].active &&
+        s_pendingTeamPick[client].desiredTeam == dec.desiredTeam &&
+        now >= s_pendingTeamPick[client].issuedAt &&
+        (now - s_pendingTeamPick[client].issuedAt) < 0.35f)
+    {
+        // Debounce rapid duplicate clicks while pfullsetup/psquadsetup is in flight
+        DM_SendVGUIMenu(client, "changeteam", false);
+        return true;
+    }
+
+    int role = DM_PickRandomRoleId((unsigned int)rand());
+    char cmd[32];
+
+    DM_SendVGUIMenu(client, "changeteam", false);
+    if (dec.action == DMTEAM_ASSIGN_SLOT_ONLY)
+    {
+        DM_SendVGUIMenu(client, "squadselect", false);
+        _snprintf(cmd, sizeof(cmd), "psquadsetup %d 0", role);
+    }
+    else
+    {
+        _snprintf(cmd, sizeof(cmd), "pfullsetup %d %d", dec.setupTeamArg, role);
+    }
+    cmd[sizeof(cmd) - 1] = 0;
+    g_pHelpers->ClientCommand(ed, cmd);
+
+    s_pendingTeamPick[client].active = true;
+    s_pendingTeamPick[client].desiredTeam = dec.desiredTeam;
+    s_pendingTeamPick[client].immediateDeploy = dec.immediateDeploy;
+    s_pendingTeamPick[client].allowFfaFallback = dec.allowFfaFallback;
+    s_pendingTeamPick[client].triedFallback = false;
+    s_pendingTeamPick[client].issuedAt = now;
+    s_pendingTeamPick[client].fallbackAt = dec.allowFfaFallback ? (now + 0.35f) : 0.0f;
+    s_pendingTeamPick[client].expireAt = now + 2.5f;
+    s_nextAutoSlotTry[client] = now + 2.5f;
+
+    if (insdm_debug.GetBool())
+        Msg("[ins_dm] Skipped class menu for client %d (pteamsetup %d -> %s, imm=%d, ffaFallback=%d)\n",
+            client, pteamArg, cmd, dec.immediateDeploy ? 1 : 0, dec.allowFfaFallback ? 1 : 0);
+
+    return true;
+}
+
+void DM_LoadoutTickTeamSetup()
+{
+    if (!g_pGlobals) return;
+    float now = g_pGlobals->curtime;
+
+    for (int i = 1; i <= g_pGlobals->maxClients && i <= INSDM_MAX_PLAYERS; i++)
+    {
+        DMPendingTeamPick &p = s_pendingTeamPick[i];
+        if (!p.active) continue;
+
+        if (!DM_IsClientInGame(i) || now < p.issuedAt)
+        {
+            p.active = false;
+            continue;
+        }
+
+        int team = DM_GetPlayerTeam(i);
+        if (team == p.desiredTeam && DM_PlayerHasSquadSlot(i))
+        {
+            bool imm = p.immediateDeploy;
+            p.active = false;
+            DM_SendVGUIMenu(i, "changeteam", false);
+            if (imm && !DM_IsPlayerAlive(i))
+                DM_ScheduleImmediateDeploy(i);
+            continue;
+        }
+
+        if (p.allowFfaFallback && !p.triedFallback && p.fallbackAt > 0.0f && now >= p.fallbackAt)
+        {
+            p.triedFallback = true;
+            int otherTeam = (p.desiredTeam == INS_TEAM_ONE) ? INS_TEAM_TWO : INS_TEAM_ONE;
+            int otherArg = (otherTeam == INS_TEAM_ONE) ? 0 : 1;
+            p.desiredTeam = otherTeam;
+            p.expireAt = now + 2.0f;
+
+            edict_t *ed = DM_GetPlayerEdict(i);
+            if (ed && g_pHelpers)
+            {
+                DM_SendVGUIMenu(i, "changeteam", false);
+                int role = DM_PickRandomRoleId((unsigned int)rand());
+                char cmd[32];
+                _snprintf(cmd, sizeof(cmd), "pfullsetup %d %d", otherArg, role);
+                cmd[sizeof(cmd) - 1] = 0;
+                g_pHelpers->ClientCommand(ed, cmd);
+                if (insdm_debug.GetBool())
+                    Msg("[ins_dm] FFA full-team fallback for client %d -> %s\n", i, cmd);
+            }
+            continue;
+        }
+
+        if (now >= p.expireAt)
+            p.active = false;
+    }
+}
+
 // ---- Auto-slotting joiners -------------------------------------------------
 void DM_LoadoutTickAutoSlot()
 {
@@ -598,12 +834,13 @@ void DM_LoadoutTickAutoSlot()
     {
         if (!DM_IsClientInGame(i) || DM_IsClientBot(i)) continue;
         if (DM_IsPlayerAlive(i)) continue;
+        if (s_pendingTeamPick[i].active) continue;
 
         int team = DM_GetPlayerTeam(i);
         // Never yank intentional spectators
         if (team == INS_TEAM_SPECTATOR) continue;
 
-        if (s_clientJoinTime[i] <= 0.0f)
+        if (s_clientJoinTime[i] <= 0.0f || now < s_clientJoinTime[i])
             s_clientJoinTime[i] = now;
         if (now - s_clientJoinTime[i] < delay)
             continue;
@@ -615,25 +852,53 @@ void DM_LoadoutTickAutoSlot()
 
         if (team == INS_TEAM_UNASSIGNED)
         {
-            // Balance into smaller team (pteamsetup 1 -> Team 2, pteamsetup 2 -> Team 1)
+            // Balance into smaller team (pfullsetup 0 -> Team 1, pfullsetup 1 -> Team 2)
             int c1 = DM_GetTeamPlayerCount(INS_TEAM_ONE);
             int c2 = DM_GetTeamPlayerCount(INS_TEAM_TWO);
-            int setupArg = (c1 <= c2) ? 2 : 1;
+            int setupArg = DM_AutoSlotTeamArg(c1, c2);
+            int desiredTeam = (setupArg == 0) ? INS_TEAM_ONE : INS_TEAM_TWO;
+            int role = DM_PickRandomRoleId((unsigned int)rand() + (unsigned int)s_autoSlotStep[i]);
+            s_autoSlotStep[i]++;
+
+            DM_SendVGUIMenu(i, "changeteam", false);
             char cmd[32];
-            _snprintf(cmd, sizeof(cmd), "pteamsetup %d", setupArg);
+            _snprintf(cmd, sizeof(cmd), "pfullsetup %d %d", setupArg, role);
+            cmd[sizeof(cmd) - 1] = 0;
             g_pHelpers->ClientCommand(ed, cmd);
-            s_nextAutoSlotTry[i] = now + 0.75f;
+
+            s_pendingTeamPick[i].active = true;
+            s_pendingTeamPick[i].desiredTeam = desiredTeam;
+            s_pendingTeamPick[i].immediateDeploy = true;
+            s_pendingTeamPick[i].allowFfaFallback = true;
+            s_pendingTeamPick[i].triedFallback = false;
+            s_pendingTeamPick[i].issuedAt = now;
+            s_pendingTeamPick[i].fallbackAt = now + 0.5f;
+            s_pendingTeamPick[i].expireAt = now + 2.0f;
+            s_nextAutoSlotTry[i] = now + 2.5f;
             continue;
         }
 
         if (!DM_PlayerHasSquadSlot(i))
         {
-            int role = s_roleIds[s_autoSlotStep[i] % 16];
+            int role = DM_PickRandomRoleId((unsigned int)rand() + (unsigned int)s_autoSlotStep[i]);
             s_autoSlotStep[i]++;
+
+            DM_SendVGUIMenu(i, "changeteam", false);
+            DM_SendVGUIMenu(i, "squadselect", false);
             char cmd[32];
-            _snprintf(cmd, sizeof(cmd), "psquadsetup %d", role);
+            _snprintf(cmd, sizeof(cmd), "psquadsetup %d 0", role);
+            cmd[sizeof(cmd) - 1] = 0;
             g_pHelpers->ClientCommand(ed, cmd);
-            s_nextAutoSlotTry[i] = now + 0.6f;
+
+            s_pendingTeamPick[i].active = true;
+            s_pendingTeamPick[i].desiredTeam = team;
+            s_pendingTeamPick[i].immediateDeploy = true;
+            s_pendingTeamPick[i].allowFfaFallback = false;
+            s_pendingTeamPick[i].triedFallback = false;
+            s_pendingTeamPick[i].issuedAt = now;
+            s_pendingTeamPick[i].fallbackAt = 0.0f;
+            s_pendingTeamPick[i].expireAt = now + 1.5f;
+            s_nextAutoSlotTry[i] = now + 1.5f;
         }
     }
 }

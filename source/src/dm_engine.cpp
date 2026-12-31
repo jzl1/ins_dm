@@ -265,6 +265,7 @@ static char s_szTeamName[4][32] = { "Unassigned", "Team 1", "Team 2", "Spectator
 static int s_umTextMsg      = -1;
 static int s_umHudMsg       = -1;
 static int s_umShowMenu     = -1;
+static int s_umVGUIMenu     = -1;
 static int s_umHintText     = -1;
 static int s_umSayText      = -1;
 static int s_umObjOrder     = -1;
@@ -1833,11 +1834,12 @@ void DM_ResolveUserMessages()
     s_umTextMsg      = 1;
     s_umHudMsg       = 3;
     s_umShowMenu     = 4;
+    s_umVGUIMenu     = 9;
     s_umHintText     = 15;
     s_umObjOrder     = 25;
     s_umPlayerStatus = 33;
-    Msg("[ins_dm] UserMessages ready: SayText=%d TextMsg=%d HudMsg=%d ShowMenu=%d HintText=%d ObjOrder=%d PlayerStatus=%d\n",
-        s_umSayText, s_umTextMsg, s_umHudMsg, s_umShowMenu, s_umHintText, s_umObjOrder, s_umPlayerStatus);
+    Msg("[ins_dm] UserMessages ready: SayText=%d TextMsg=%d HudMsg=%d ShowMenu=%d VGUIMenu=%d HintText=%d ObjOrder=%d PlayerStatus=%d\n",
+        s_umSayText, s_umTextMsg, s_umHudMsg, s_umShowMenu, s_umVGUIMenu, s_umHintText, s_umObjOrder, s_umPlayerStatus);
 }
 
 static void SendTextMsgDest(int clientOrZeroForAll, int dest, const char *msg)
@@ -1949,6 +1951,21 @@ void DM_SendShowMenu(int client, int validSlotsMask, int displayTimeSec, bool ne
     g_pEngine->MessageEnd();
 }
 
+void DM_SendVGUIMenu(int client, const char *panelName, bool show)
+{
+    if (!g_pEngine || s_umVGUIMenu < 0 || client <= 0 || !panelName || !panelName[0]) return;
+    CDMRecipientFilter filter;
+    filter.AddClient(client);
+    if (filter.GetRecipientCount() <= 0) return;
+
+    bf_write *bf = g_pEngine->UserMessageBegin(&filter, s_umVGUIMenu);
+    if (!bf) return;
+    bf->WriteString(panelName);
+    bf->WriteByte(show ? 1 : 0);
+    bf->WriteByte(0);
+    g_pEngine->MessageEnd();
+}
+
 void DM_SendClearObjOrder(int clientOrZeroForAll)
 {
     if (!g_pEngine || s_umObjOrder < 0) return;
@@ -1988,6 +2005,13 @@ struct SavedConVar
 
 static SavedConVar s_savedConVars[16];
 static int         s_savedConVarCount = 0;
+
+int DM_GetConVarInt(const char *name, int defaultVal)
+{
+    if (!g_pCVar || !name || !name[0]) return defaultVal;
+    ConVar *cv = g_pCVar->FindVar(name);
+    return cv ? cv->GetInt() : defaultVal;
+}
 
 void DM_SetSavedConVarInt(const char *name, int value)
 {

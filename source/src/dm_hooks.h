@@ -39,6 +39,7 @@ bool DM_ApplyCommanderPromoSuppression(bool suppress,
                                        unsigned char *pPromoPending,
                                        float *pNoCmdrTimer);
 void DM_SchedulePlayerRespawn(int client, float delaySec);
+void DM_ScheduleImmediateDeploy(int client);
 void DM_CancelPlayerRespawn(int client);
 void DM_ClearAllRespawns();
 void DM_TickRespawns(bool allowRespawns);
